@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.2.0"', pyproject)
+        self.assertIn('version = "0.2.1"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.2.0")
-        self.assertEqual(sj["packages"][0]["version"], "0.2.0")
+        self.assertEqual(sj["version"], "0.2.1")
+        self.assertEqual(sj["packages"][0]["version"], "0.2.1")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -152,6 +152,43 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 compose_txt = (Path(tmp) / "docker-compose.yml").read_text(encoding="utf-8")
                 self.assertIn("0.0.0.0:8899:8888", compose_txt)
+            finally:
+                if old_home is None:
+                    os.environ.pop("OPSAIRLOCK_HOME", None)
+                else:
+                    os.environ["OPSAIRLOCK_HOME"] = old_home
+
+
+    def test_connect_updates_external_host_to_assigned_subdomain_in_router_mode(self):
+        import argparse
+        from unittest.mock import patch
+        from opsairlock.cli import _cmd_connect, main as cli_main
+        from opsairlock.config import load_env
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_home = os.environ.get("OPSAIRLOCK_HOME")
+            os.environ["OPSAIRLOCK_HOME"] = tmp
+            try:
+                self.assertEqual(cli_main(["install", "--skip-connect", "--dry-run"]), 0)
+                self.assertEqual(load_env(Path(tmp))["EXTERNAL_HOST"], "router.opsairlock.com")
+                conn_args = argparse.Namespace(
+                    router_url="https://router.opsairlock.com",
+                    channel="slack",
+                    token=None,
+                    poll_interval=0.01,
+                    timeout=5.0,
+                )
+                fake_paired = {
+                    "token": "oar_test_tok",
+                    "subdomain": "srv-demo99",
+                    "channel_user": "U123",
+                }
+                with patch("opsairlock.cli.ApprovalClient.start_pairing", return_value=fake_paired),                      patch("opsairlock.cli.subprocess.run"),                      patch("opsairlock.cli._wait_until_ready", return_value=True):
+                    rc = _cmd_connect(conn_args)
+                self.assertEqual(rc, 0)
+                updated = load_env(Path(tmp))
+                self.assertEqual(updated["EXTERNAL_HOST"], "srv-demo99.opsairlock.com")
+                self.assertEqual(updated["EXTERNAL_PORT"], "443")
             finally:
                 if old_home is None:
                     os.environ.pop("OPSAIRLOCK_HOME", None)

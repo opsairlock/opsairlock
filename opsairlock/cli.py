@@ -555,7 +555,10 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     paired = client.start_pairing(channel_type=args.channel, on_pair_url=_show_link)
     env["OPSAIRLOCK_ROUTER_URL"] = router_url
     env["OPSAIRLOCK_ROUTER_TOKEN"] = str(paired["token"])
-    if paired.get("subdomain") and env.get("EXTERNAL_HOST", "").endswith(".sslip.io"):
+    if paired.get("subdomain") and (
+        env.get("PROXY_MODE") == "router"
+        or env.get("EXTERNAL_HOST", "").endswith(".sslip.io")
+    ):
         env["EXTERNAL_HOST"] = f"{paired['subdomain']}.opsairlock.com"
         env["EXTERNAL_PORT"] = "443"
         _sync_warpgate_yaml(home, env, enable_agent_ssh=False)
