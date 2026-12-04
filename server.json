@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.opsairlock/opsairlock-mcp",
   "title": "OpsAirlock MCP",
-  "description": "Fail-closed MCP guardrail for sandboxed Linux server access with Slack/Telegram approvals and local session audit.",
-  "version": "0.1.0",
+  "description": "Fail-closed MCP guardrail for sandboxed Linux access with Slack approvals and local session audit.",
+  "version": "0.1.1",
   "websiteUrl": "https://opsairlock.com",
   "repository": {
     "url": "https://github.com/opsairlock/opsairlock",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "opsairlock",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "transport": {
         "type": "stdio"
       }

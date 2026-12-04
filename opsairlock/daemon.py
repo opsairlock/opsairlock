@@ -80,7 +80,7 @@ def _bridge_ws_stream(client: ApprovalClient, local_base_url: str, item: Dict[st
             router_sock = raw_router
         r_headers = {
             "Authorization": f"Bearer {client.router_token}",
-            "User-Agent": "OpsAirlock-CLI/0.1.0",
+            "User-Agent": "OpsAirlock-CLI/0.1.1",
         }
         r_code, _ = client_ws_handshake(
             router_sock,

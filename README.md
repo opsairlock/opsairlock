@@ -38,3 +38,5 @@ In 60 seconds, `opsairlock install` initializes the single-port bastion, pairs y
 ## Attribution & License
 
 Licensed under the Apache-2.0 License. Powered by the unmodified upstream [Warpgate](https://github.com/warp-tech/warpgate) (Apache-2.0) bastion engine. See [`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE).
+
+<!-- mcp-name: io.github.opsairlock/opsairlock-mcp -->
