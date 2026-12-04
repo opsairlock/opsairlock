@@ -4,10 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opsairlock"
-version = "0.1.1"
+version = "0.1.2"
 description = "60-second zero-trust access airlock, OS sandbox, and Slack-first control plane for AI Agents and freelancers."
 readme = "README.md"
 license = {text = "Apache-2.0"}
+authors = [{name = "OpsAirlock", email = "hello@opsairlock.com"}]
 requires-python = ">=3.9"
 dependencies = []
 keywords = ["ssh", "bastion", "ai-agent", "mcp", "zero-trust", "security", "devops", "slack"]
@@ -15,6 +16,7 @@ keywords = ["ssh", "bastion", "ai-agent", "mcp", "zero-trust", "security", "devo
 [project.urls]
 Homepage = "https://opsairlock.com"
 Repository = "https://github.com/opsairlock/opsairlock"
+Issues = "https://github.com/opsairlock/opsairlock/issues"
 
 [project.scripts]
 opsairlock = "opsairlock.cli:main"

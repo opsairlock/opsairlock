@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.1.1"', pyproject)
+        self.assertIn('version = "0.1.2"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,10 +87,35 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.1.1")
-        self.assertEqual(sj["packages"][0]["version"], "0.1.1")
+        self.assertEqual(sj["version"], "0.1.2")
+        self.assertEqual(sj["packages"][0]["version"], "0.1.2")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
+
+
+    def test_daemon_uses_dynamic_version_and_mcp_supports_version_flag(self):
+        import io
+        from contextlib import redirect_stdout
+        from opsairlock import __version__
+        from opsairlock.mcp_server import main as mcp_main
+
+        root = Path(__file__).resolve().parent.parent
+        daemon_src = (root / "opsairlock" / "daemon.py").read_text(encoding="utf-8")
+        self.assertIn('f"OpsAirlock-CLI/{__version__}"', daemon_src)
+        self.assertNotIn("OpsAirlock-CLI/0.", daemon_src)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = mcp_main(["--version"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), f"opsairlock-mcp {__version__}")
+
+    def test_oidc_release_workflow_present(self):
+        root = Path(__file__).resolve().parent.parent
+        wf = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("pypa/gh-action-pypi-publish@release/v1", wf)
+        self.assertIn("mcp-publisher login github-oidc", wf)
+        self.assertIn("id-token: write", wf)
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,21 +17,23 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify tag matches package and server.json versions
+      - name: Verify tag matches package, module, and server.json versions
         run: |
           python3 - << 'PY'
           import json, os, tomllib
           from pathlib import Path
+          import opsairlock
 
           tag_ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
           py_ver = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          mod_ver = opsairlock.__version__
           sj = json.loads(Path("server.json").read_text())
           sj_ver = sj["version"]
           pkg_ver = sj["packages"][0]["version"]
 
-          assert tag_ver == py_ver == sj_ver == pkg_ver, (
+          assert tag_ver == py_ver == mod_ver == sj_ver == pkg_ver, (
               f"Version mismatch: tag={tag_ver}, pyproject={py_ver}, "
-              f"server.json={sj_ver}, package={pkg_ver}"
+              f"__init__={mod_ver}, server.json={sj_ver}, package={pkg_ver}"
           )
           print(f"All versions aligned: {tag_ver}")
           PY

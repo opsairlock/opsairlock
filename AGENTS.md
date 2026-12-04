@@ -10,10 +10,10 @@ This repository (`opsairlock/opsairlock`, Apache-2.0) is the **open-source Linux
 - **Single Source of Version**: Every release bump MUST update the version consistently across:
   1. `pyproject.toml` (`version`)
   2. `opsairlock/__init__.py` (`__version__`)
-  3. `opsairlock/daemon.py` (`User-Agent`)
-  4. `install.sh` (header)
-  5. `server.json` (`version` & `packages[0].version`)
-  6. `tests/test_install_and_packaging.py`
+  3. `install.sh` (header)
+  4. `server.json` (`version` & `packages[0].version`)
+  5. `tests/test_install_and_packaging.py`
+  *(Note: `opsairlock/daemon.py`, `approval.py`, `cli.py`, and `mcp_server.py` derive their version dynamically from `opsairlock.__version__`.)*
 - **PyPI Immutability**: Never reuse or overwrite an already-published PyPI version number. Always bump cleanly before tagging (`git tag vX.Y.Z`) and uploading.
 
 ## 2. Strict Open-Core Repository Boundary
@@ -29,3 +29,11 @@ This repository (`opsairlock/opsairlock`, Apache-2.0) is the **open-source Linux
   python3 -m unittest discover -s tests -v
   ```
   All tests must pass with zero warnings or leftover `__pycache__` artifacts.
+
+## 4. Automated OIDC Release Pipeline
+- Pushing a SemVer tag (`vX.Y.Z`) to `opsairlock/opsairlock` automatically triggers `.github/workflows/release.yml`:
+  1. Verifies version parity across the git tag, `pyproject.toml`, `opsairlock/__init__.py`, and `server.json`.
+  2. Runs the full offline `unittest` suite.
+  3. Publishes wheel & sdist to PyPI via **Trusted Publishing (OIDC)** (zero API tokens).
+  4. Publishes `io.github.opsairlock/opsairlock-mcp` to the Official MCP Registry via **GitHub Actions OIDC** (`mcp-publisher login github-oidc`).
+- Always preserve `.github/workflows/release.yml` in every release archive.

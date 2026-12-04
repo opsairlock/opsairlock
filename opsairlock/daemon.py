@@ -16,6 +16,7 @@ from .ws_codec import client_ws_handshake, relay_ws_pair
 from contextlib import redirect_stdout
 from typing import Callable, Dict, List, Optional
 
+from . import __version__
 from .approval import ApprovalClient
 
 ALLOWED_REMOTE_ACTIONS = {"status", "doctor", "audit", "grant", "revoke"}
@@ -80,7 +81,7 @@ def _bridge_ws_stream(client: ApprovalClient, local_base_url: str, item: Dict[st
             router_sock = raw_router
         r_headers = {
             "Authorization": f"Bearer {client.router_token}",
-            "User-Agent": "OpsAirlock-CLI/0.1.1",
+            "User-Agent": f"OpsAirlock-CLI/{__version__}",
         }
         r_code, _ = client_ws_handshake(
             router_sock,

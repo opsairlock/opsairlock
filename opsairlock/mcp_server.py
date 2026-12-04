@@ -290,7 +290,11 @@ class OpsAirlockMCPServer:
                 out_stream.flush()
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if any(flag in ("--version", "-V") for flag in args):
+        print(f"opsairlock-mcp {__version__}")
+        return 0
     server = OpsAirlockMCPServer()
     server.serve_stdio()
     return 0
