@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.1.2"', pyproject)
+        self.assertIn('version = "0.2.0"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.1.2")
-        self.assertEqual(sj["packages"][0]["version"], "0.1.2")
+        self.assertEqual(sj["version"], "0.2.0")
+        self.assertEqual(sj["packages"][0]["version"], "0.2.0")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -116,6 +116,47 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         self.assertIn("pypa/gh-action-pypi-publish@release/v1", wf)
         self.assertIn("mcp-publisher login github-oidc", wf)
         self.assertIn("id-token: write", wf)
+
+
+    def test_default_install_uses_zero_port_router_mode(self):
+        from opsairlock.cli import main as cli_main
+        with tempfile.TemporaryDirectory() as tmp:
+            old_home = os.environ.get("OPSAIRLOCK_HOME")
+            os.environ["OPSAIRLOCK_HOME"] = tmp
+            try:
+                rc = cli_main(["install", "--skip-connect", "--dry-run"])
+                self.assertEqual(rc, 0)
+                env_txt = (Path(tmp) / ".env.airlock").read_text(encoding="utf-8")
+                compose_txt = (Path(tmp) / "docker-compose.yml").read_text(encoding="utf-8")
+                self.assertIn("PROXY_MODE=router", env_txt)
+                self.assertIn("127.0.0.1:8888:8888", compose_txt)
+                self.assertNotIn("0.0.0.0:", compose_txt)
+                self.assertFalse((Path(tmp) / "Caddyfile.airlock").exists())
+            finally:
+                if old_home is None:
+                    os.environ.pop("OPSAIRLOCK_HOME", None)
+                else:
+                    os.environ["OPSAIRLOCK_HOME"] = old_home
+
+    def test_explicit_config_file_enables_standalone_port(self):
+        from opsairlock.cli import main as cli_main
+        with tempfile.TemporaryDirectory() as tmp:
+            old_home = os.environ.get("OPSAIRLOCK_HOME")
+            os.environ["OPSAIRLOCK_HOME"] = tmp
+            try:
+                (Path(tmp) / ".env.airlock").write_text(
+                    "PROXY_MODE=standalone\nEXTERNAL_HOST=1.2.3.4\nEXTERNAL_PORT=8899\n",
+                    encoding="utf-8",
+                )
+                rc = cli_main(["install", "--skip-connect", "--dry-run"])
+                self.assertEqual(rc, 0)
+                compose_txt = (Path(tmp) / "docker-compose.yml").read_text(encoding="utf-8")
+                self.assertIn("0.0.0.0:8899:8888", compose_txt)
+            finally:
+                if old_home is None:
+                    os.environ.pop("OPSAIRLOCK_HOME", None)
+                else:
+                    os.environ["OPSAIRLOCK_HOME"] = old_home
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OpsAirlock v0.1.2 — Single-Step PEP-668-Safe Installer & Setup
+# OpsAirlock v0.2.0 — Single-Step PEP-668-Safe Installer & Setup
 set -euo pipefail
 
 INSTALL_ROOT="${OPSAIRLOCK_INSTALL_DIR:-$HOME/.opsairlock/app}"

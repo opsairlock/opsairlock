@@ -6,11 +6,13 @@ import argparse
 import json
 import os
 import secrets
+import shutil
 import ssl
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -82,7 +84,7 @@ def _sync_warpgate_yaml(
             raw,
             external_host=env["EXTERNAL_HOST"],
             external_port=int(env["EXTERNAL_PORT"]),
-            trust_x_forwarded=(env.get("PROXY_MODE") == "caddy" or env.get("EXTERNAL_HOST", "").endswith(".opsairlock.com")),
+            trust_x_forwarded=(env.get("PROXY_MODE") in ("router", "caddy") or env.get("EXTERNAL_HOST", "").endswith(".opsairlock.com")),
             enable_agent_ssh=enable_agent_ssh,
         )
         cfg_path.write_text(patched, encoding="utf-8")
@@ -97,15 +99,22 @@ def _sync_warpgate_yaml(
             raw,
             external_host=env["EXTERNAL_HOST"],
             external_port=int(env["EXTERNAL_PORT"]),
-            trust_x_forwarded=(env.get("PROXY_MODE") == "caddy" or env.get("EXTERNAL_HOST", "").endswith(".opsairlock.com")),
+            trust_x_forwarded=(env.get("PROXY_MODE") in ("router", "caddy") or env.get("EXTERNAL_HOST", "").endswith(".opsairlock.com")),
             enable_agent_ssh=enable_agent_ssh,
         )
         cfg_path.write_text(patched, encoding="utf-8")
         subprocess.run(["sudo", "chown", "-R", "1000:1000", str(home / "warpgate-data")], check=False)
 
 
+def _resolve_opsairlock_bin() -> str:
+    found = shutil.which("opsairlock")
+    if found:
+        return os.path.abspath(found)
+    return "/usr/local/bin/opsairlock"
+
+
 def _install_systemd_daemon(home: Path, dry_run: bool = False) -> Path:
-    unit_text = render_systemd_daemon_unit(home=home)
+    unit_text = render_systemd_daemon_unit(opsairlock_bin=_resolve_opsairlock_bin(), home=home)
     unit_path = home / "opsairlock-daemon.service"
     unit_path.write_text(unit_text, encoding="utf-8")
     if not dry_run:
@@ -120,10 +129,9 @@ def _install_systemd_daemon(home: Path, dry_run: bool = False) -> Path:
 
 
 def _cmd_install(args: argparse.Namespace) -> int:
-    """All-in-one VPS onboarding: init bastion -> connect Slack/Telegram -> enable daemon."""
+    """All-in-one VPS onboarding: init bastion (zero-port router default) -> connect Slack -> enable daemon."""
     if not args.host and not args.skip_connect:
         args.non_interactive = True
-        args.proxy = args.proxy or "caddy"
     rc = _cmd_init(args)
     if rc != 0:
         return rc
@@ -175,20 +183,41 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
 def _cmd_init(args: argparse.Namespace) -> int:
     home = get_home()
     existing_env = load_env(home)
-    proxy_mode = args.proxy or ("caddy" if detect_caddy() else "standalone")
+    env_mode = existing_env.get("PROXY_MODE", "").strip().lower()
+    if args.proxy:
+        proxy_mode = args.proxy
+    elif env_mode in ("router", "caddy", "standalone"):
+        proxy_mode = env_mode
+    else:
+        proxy_mode = "router"
 
     local_ip = detect_local_ip()
-    host = args.host
-    if not host:
-        default_host = f"{local_ip}.sslip.io"
-        if args.non_interactive or not sys.stdin.isatty():
-            host = default_host
-        else:
-            entered = input(f"Public domain or IP [{default_host}]: ").strip()
-            host = entered or default_host
+    router_url = (getattr(args, "router_url", None) or existing_env.get("OPSAIRLOCK_ROUTER_URL") or DEFAULT_ROUTER_URL).strip()
+    router_host = urllib.parse.urlparse(router_url).hostname or "router.opsairlock.com"
 
-    ext_port = args.port or (443 if proxy_mode == "caddy" else 8080)
-    listen_port = 8888 if proxy_mode == "caddy" else ext_port
+    host = args.host or existing_env.get("EXTERNAL_HOST", "").strip() or None
+    if not host:
+        if proxy_mode == "router":
+            host = router_host
+        else:
+            default_host = f"{local_ip}.sslip.io"
+            if args.non_interactive or not sys.stdin.isatty():
+                host = default_host
+            else:
+                entered = input(f"Public domain or IP [{default_host}]: ").strip()
+                host = entered or default_host
+
+    env_ext_port = int(existing_env["EXTERNAL_PORT"]) if existing_env.get("EXTERNAL_PORT", "").isdigit() else None
+    env_listen_port = int(existing_env["LISTEN_PORT"]) if existing_env.get("LISTEN_PORT", "").isdigit() else None
+    if proxy_mode == "router":
+        ext_port = args.port or 443
+        listen_port = env_listen_port or 8888
+    elif proxy_mode == "caddy":
+        ext_port = args.port or env_ext_port or 443
+        listen_port = env_listen_port or 8888
+    else:
+        ext_port = args.port or env_ext_port or 8080
+        listen_port = args.port or env_listen_port or ext_port
     target_name = args.target_name or DEFAULT_TARGET_NAME
     target_host = args.target_host or local_ip
     ssh_user = args.ssh_user or detect_current_user()
@@ -247,7 +276,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 break
 
     print(f"=== {PRODUCT_NAME} v{__version__} Initialized ===")
-    print(f"Mode          : {proxy_mode} (single HTTPS port {ext_port}, local listen {listen_port})")
+    if proxy_mode == "router":
+        print(f"Mode          : router (zero public ports — loopback 127.0.0.1:{listen_port}, outbound HTTPS)")
+    else:
+        print(f"Mode          : {proxy_mode} (single HTTPS port {ext_port}, local listen {listen_port})")
     print(f"Target Host   : {target_name} -> {ssh_user}@{target_host}:22")
     print(f"Admin Console : {base_url}/@warpgate/admin")
     print(f"Admin User    : admin")
@@ -610,7 +642,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst = sub.add_parser("install", help="All-in-one VPS setup: deploy airlock, connect Slack/Telegram, and enable daemon")
     p_inst.add_argument("--host", help="Public domain or IP")
     p_inst.add_argument("--port", type=int, help="External HTTPS port")
-    p_inst.add_argument("--proxy", choices=["caddy", "standalone"], help="Reverse proxy mode")
+    p_inst.add_argument("--proxy", choices=["router", "caddy", "standalone"], help="Reverse proxy mode")
     p_inst.add_argument("--target-name", default=DEFAULT_TARGET_NAME)
     p_inst.add_argument("--target-host", help="Host private IP reachable from Docker container")
     p_inst.add_argument("--ssh-user", help="Fallback host SSH username")
@@ -630,7 +662,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", help="Initialize the single-port airlock on this VPS (low-level)")
     p_init.add_argument("--host", help="Public domain or IP")
     p_init.add_argument("--port", type=int, help="External HTTPS port")
-    p_init.add_argument("--proxy", choices=["caddy", "standalone"], help="Reverse proxy mode")
+    p_init.add_argument("--proxy", choices=["router", "caddy", "standalone"], help="Reverse proxy mode")
     p_init.add_argument("--target-name", default=DEFAULT_TARGET_NAME)
     p_init.add_argument("--target-host", help="Host private IP reachable from Docker container")
     p_init.add_argument("--ssh-user", help="Host SSH login username (defaults to current OS user)")
