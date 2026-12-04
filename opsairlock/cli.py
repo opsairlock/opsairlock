@@ -123,7 +123,8 @@ def _install_systemd_daemon(home: Path, dry_run: bool = False) -> Path:
         target = user_dir / "opsairlock-daemon.service"
         target.write_text(unit_text, encoding="utf-8")
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-        subprocess.run(["systemctl", "--user", "enable", "--now", "opsairlock-daemon.service"], check=False)
+        subprocess.run(["systemctl", "--user", "enable", "opsairlock-daemon.service"], check=False)
+        subprocess.run(["systemctl", "--user", "restart", "opsairlock-daemon.service"], check=False)
         subprocess.run(["sudo", "loginctl", "enable-linger", detect_current_user()], check=False)
     return unit_path
 
@@ -567,6 +568,9 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d", "--force-recreate"], check=False)
             _wait_until_ready(local_api_base_url(env))
     save_env(env, home=home)
+    user_unit = Path.home() / ".config" / "systemd" / "user" / "opsairlock-daemon.service"
+    if user_unit.exists():
+        subprocess.run(["systemctl", "--user", "restart", "opsairlock-daemon.service"], check=False)
     who = paired.get("channel_user") or args.channel
     print(f"Connected to {args.channel} ({who}) via {router_url}. High-risk commands will now ping your phone.")
     return 0
