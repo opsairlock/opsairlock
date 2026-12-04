@@ -1,0 +1,91 @@
+name: Release to PyPI & MCP Registry
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches package and server.json versions
+        run: |
+          python3 - << 'PY'
+          import json, os, tomllib
+          from pathlib import Path
+
+          tag_ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          py_ver = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          sj = json.loads(Path("server.json").read_text())
+          sj_ver = sj["version"]
+          pkg_ver = sj["packages"][0]["version"]
+
+          assert tag_ver == py_ver == sj_ver == pkg_ver, (
+              f"Version mismatch: tag={tag_ver}, pyproject={py_ver}, "
+              f"server.json={sj_ver}, package={pkg_ver}"
+          )
+          print(f"All versions aligned: {tag_ver}")
+          PY
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build distributions
+        run: |
+          python3 -m pip install --upgrade build
+          python3 -m build
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-pypi:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Download dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-mcp-registry:
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Wait for PyPI metadata propagation
+        run: sleep 15
+
+      - name: Install mcp-publisher
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+
+      - name: Authenticate via GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Validate and publish to Official MCP Registry
+        run: |
+          ./mcp-publisher validate
+          ./mcp-publisher publish
