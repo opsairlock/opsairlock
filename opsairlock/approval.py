@@ -1,0 +1,213 @@
+"""Outbound-only Human-in-the-Loop (HITL) approval & pairing client for OpsAirlock Router."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Dict, List, Optional
+
+from . import DEFAULT_ROUTER_URL, __version__
+
+
+class ApprovalClient:
+    """Submits lightweight approval tickets to OpsAirlock Approval Router and polls verdict."""
+
+    def __init__(
+        self,
+        router_url: Optional[str] = None,
+        router_token: Optional[str] = None,
+        server_label: Optional[str] = None,
+        poll_interval: float = 2.0,
+        timeout_seconds: float = 120.0,
+    ) -> None:
+        self.router_url = (
+            router_url if router_url is not None else os.environ.get("OPSAIRLOCK_ROUTER_URL", "")
+        ).strip().rstrip("/")
+        self.router_token = (
+            router_token if router_token is not None else os.environ.get("OPSAIRLOCK_ROUTER_TOKEN", "")
+        ).strip()
+        self.server_label = (server_label or os.environ.get("OPSAIRLOCK_TARGET", "prod-server")).strip()
+        self.poll_interval = poll_interval
+        self.timeout_seconds = timeout_seconds
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.router_url and self.router_token)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        with_auth: bool = True,
+    ) -> Dict[str, Any]:
+        url = f"{self.router_url}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers: Dict[str, str] = {"Accept": "application/json", "User-Agent": f"OpsAirlock-CLI/{__version__}"}
+        if with_auth and self.router_token:
+            headers["Authorization"] = f"Bearer {self.router_token}"
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8").strip()
+            return json.loads(raw) if raw else {}
+
+    def start_pairing(
+        self,
+        channel_type: str = "telegram",
+        on_pair_url: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Initiate zero-ID pairing via clickable URL / QR page and poll for issued token."""
+        if not self.router_url:
+            self.router_url = DEFAULT_ROUTER_URL
+        started = self._request(
+            "POST",
+            "/api/v1/pair/start",
+            {"server_label": self.server_label, "channel_type": channel_type},
+            with_auth=False,
+        )
+        if on_pair_url is not None:
+            on_pair_url(started)
+
+        pair_code = started.get("pair_code")
+        if not pair_code:
+            raise RuntimeError("Router did not return a pair_code.")
+
+        deadline = time.monotonic() + self.timeout_seconds
+        while time.monotonic() < deadline:
+            state = self._request("GET", f"/api/v1/pair/{pair_code}", with_auth=False)
+            status = str(state.get("status", "PENDING")).upper()
+            if status == "COMPLETED" and state.get("token"):
+                return state
+            if status == "EXPIRED":
+                raise RuntimeError("Pairing code expired. Please run 'opsairlock connect' again.")
+            time.sleep(self.poll_interval)
+        raise TimeoutError("Pairing timed out waiting for Slack/Telegram confirmation.")
+
+    def request_approval(
+        self,
+        actor: str,
+        channel: str,
+        command: str,
+        rule_ids: List[str],
+        severity: str,
+    ) -> Dict[str, Any]:
+        """Request human approval for a high-risk command. Fails closed if router is absent or unreachable."""
+        if not self.is_configured:
+            return {
+                "verdict": "DENIED_NO_ROUTER",
+                "approved": False,
+                "reason": "Blocked by Fail-Closed policy (no OpsAirlock Approval Router connected).",
+            }
+
+        try:
+            created = self._request(
+                "POST",
+                "/api/v1/approvals",
+                {
+                    "server_label": self.server_label,
+                    "actor": actor,
+                    "channel": channel,
+                    "command": command,
+                    "rule_ids": rule_ids,
+                    "severity": severity,
+                },
+            )
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            return {
+                "verdict": "DENIED_ROUTER_ERROR",
+                "approved": False,
+                "reason": f"Approval Router unreachable (Fail-Closed): {exc}",
+            }
+
+        req_id = created.get("request_id")
+        if not req_id:
+            return {
+                "verdict": "DENIED_ROUTER_ERROR",
+                "approved": False,
+                "reason": "Approval Router returned no request_id (Fail-Closed).",
+            }
+
+        deadline = time.monotonic() + self.timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                state = self._request("GET", f"/api/v1/approvals/{req_id}")
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                return {
+                    "verdict": "DENIED_ROUTER_ERROR",
+                    "approved": False,
+                    "request_id": req_id,
+                    "reason": f"Approval Router poll error (Fail-Closed): {exc}",
+                }
+
+            status = str(state.get("status", "PENDING")).upper()
+            if status == "APPROVED":
+                return {
+                    "verdict": "APPROVED",
+                    "approved": True,
+                    "request_id": req_id,
+                    "decided_by": state.get("decided_by"),
+                }
+            if status in ("DENIED", "EXPIRED"):
+                return {
+                    "verdict": status,
+                    "approved": False,
+                    "request_id": req_id,
+                    "decided_by": state.get("decided_by"),
+                    "reason": f"Command {status.lower()} by server owner.",
+                }
+            time.sleep(self.poll_interval)
+
+        return {
+            "verdict": "TIMED_OUT",
+            "approved": False,
+            "request_id": req_id,
+            "reason": f"Approval request {req_id} timed out after {int(self.timeout_seconds)}s (Fail-Closed).",
+        }
+
+    def send_digest(self, report: Dict[str, Any]) -> Dict[str, Any]:
+        """Push sanitized audit digest metadata (zero raw stdout/secrets) to Approval Router."""
+        if not self.is_configured:
+            return {"sent": False, "reason": "No Approval Router connected."}
+        payload = {
+            "server_label": self.server_label,
+            "overall_status": report.get("overall_status", "GREEN"),
+            "summary": report.get("summary", {}),
+            "flagged_rules": sorted({f.get("rule_id", "") for f in report.get("findings", []) if f.get("rule_id")}),
+            "replay_urls": [s.get("replay_url", "") for s in report.get("sessions", []) if s.get("replay_url")][:5],
+        }
+        return self._request("POST", "/api/v1/digest", payload)
+
+    def poll_next_command(self) -> Optional[Dict[str, Any]]:
+        """Poll next Slack-dispatched management command from Approval Router."""
+        if not self.is_configured:
+            return None
+        res = self._request("GET", "/api/v1/commands/next")
+        return res.get("command")
+
+    def post_command_result(self, cmd_id: str, status: str, result_text: str) -> Dict[str, Any]:
+        """Return sanitized command execution result to Approval Router."""
+        return self._request(
+            "POST",
+            f"/api/v1/commands/{cmd_id}/result",
+            {"status": status, "result_text": result_text},
+        )
+
+    def poll_next_proxy_request(self) -> Optional[Dict[str, Any]]:
+        """Poll next incoming subdomain HTTP request for zero-config Web SSH tunneling."""
+        if not self.is_configured:
+            return None
+        res = self._request("GET", "/api/v1/proxy/next")
+        return res.get("request")
+
+    def post_proxy_response(self, req_id: str, status: int, headers: Dict[str, str], body_b64: str) -> Dict[str, Any]:
+        """Return local Warpgate HTTP response back through the zero-config subdomain tunnel."""
+        return self._request(
+            "POST",
+            f"/api/v1/proxy/{req_id}/response",
+            {"status": status, "headers": headers, "body_b64": body_b64},
+        )

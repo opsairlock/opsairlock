@@ -1,0 +1,12 @@
+# Secrets and local airlock runtime state
+.env.*
+warpgate-data/
+grants.json
+*.jsonl
+Caddyfile.airlock
+docker-compose.yml
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/

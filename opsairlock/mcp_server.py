@@ -1,0 +1,296 @@
+"""Zero-dependency stdio JSON-RPC 2.0 MCP Server for OpsAirlock with HITL Guardrail."""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, IO, List, Optional
+
+from . import __version__
+from .approval import ApprovalClient
+from .audit_engine import classify_command
+from .config import mcp_audit_log_path
+from .ttl import iso_utc, utc_now
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+
+class OpsAirlockMCPServer:
+    """Routes AI Agent tool calls through pre-execution guardrails, HITL approval, and Agent SSH."""
+
+    def __init__(
+        self,
+        host: Optional[str] = None,
+        ssh_port: Optional[int] = None,
+        user: Optional[str] = None,
+        target: Optional[str] = None,
+        audit_log: Optional[Path] = None,
+        dry_run: Optional[bool] = None,
+        approval_client: Optional[ApprovalClient] = None,
+    ) -> None:
+        self.host = host or os.environ.get("OPSAIRLOCK_HOST", "localhost")
+        self.ssh_port = ssh_port or int(os.environ.get("OPSAIRLOCK_SSH_PORT", "2222"))
+        self.user = user or os.environ.get("OPSAIRLOCK_USER", "agent-ops")
+        self.target = target or os.environ.get("OPSAIRLOCK_TARGET", "prod-server")
+        self.audit_log = audit_log or mcp_audit_log_path()
+        self.approval_client = approval_client or ApprovalClient(server_label=self.target)
+        if dry_run is None:
+            self.dry_run = os.environ.get("OPSAIRLOCK_DRY_RUN", "0") == "1"
+        else:
+            self.dry_run = dry_run
+
+    def _append_audit_entry(
+        self,
+        audit_id: str,
+        command: str,
+        exit_code: int,
+        duration_ms: int,
+        verdict: str = "ALLOWED",
+        rule_ids: Optional[List[str]] = None,
+    ) -> None:
+        self.audit_log.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "timestamp": iso_utc(utc_now()),
+            "audit_id": audit_id,
+            "session_id": f"mcp-{audit_id}",
+            "actor": self.user,
+            "channel": "AGENT_MCP",
+            "host": self.host,
+            "target": self.target,
+            "command": command,
+            "exit_code": exit_code,
+            "duration_ms": duration_ms,
+            "verdict": verdict,
+            "rule_ids": rule_ids or [],
+        }
+        with self.audit_log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+
+    def execute_remote_command(self, command: str, timeout: int = 30) -> Dict[str, Any]:
+        audit_id = secrets.token_hex(6)
+        start = time.monotonic()
+
+        # Pre-execution risk classification & HITL approval / Fail-Closed gate
+        hits = classify_command(command)
+        critical_hits = [h for h in hits if h["severity"] == "CRITICAL"]
+        rule_ids = [h["rule_id"] for h in hits]
+        verdict = "ALLOWED"
+
+        if critical_hits:
+            decision = self.approval_client.request_approval(
+                actor=self.user,
+                channel="AGENT_MCP",
+                command=command,
+                rule_ids=[h["rule_id"] for h in critical_hits],
+                severity="CRITICAL",
+            )
+            verdict = str(decision.get("verdict", "DENIED"))
+            if not decision.get("approved"):
+                duration_ms = int((time.monotonic() - start) * 1000)
+                self._append_audit_entry(
+                    audit_id, command, exit_code=126, duration_ms=duration_ms,
+                    verdict=verdict, rule_ids=rule_ids,
+                )
+                return {
+                    "audit_id": audit_id,
+                    "exit_code": 126,
+                    "verdict": verdict,
+                    "stdout": "",
+                    "stderr": decision.get("reason", "Blocked by OpsAirlock guardrail."),
+                }
+
+        if self.dry_run:
+            stdout = f"[dry-run] {self.user}:{self.target}@{self.host}:{self.ssh_port} $ {command}\n"
+            stderr = ""
+            exit_code = 0
+        else:
+            ssh_cmd = [
+                "ssh",
+                "-p",
+                str(self.ssh_port),
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "BatchMode=yes",
+                f"{self.user}:{self.target}@{self.host}",
+                "--",
+                command,
+            ]
+            try:
+                proc = subprocess.run(
+                    ssh_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+                stdout = proc.stdout
+                stderr = proc.stderr
+                exit_code = proc.returncode
+            except subprocess.TimeoutExpired:
+                stdout = ""
+                stderr = f"Command timed out after {timeout}s."
+                exit_code = 124
+            except OSError as exc:
+                stdout = ""
+                stderr = f"SSH transport error: {exc}"
+                exit_code = 127
+
+        duration_ms = int((time.monotonic() - start) * 1000)
+        self._append_audit_entry(
+            audit_id, command, exit_code, duration_ms, verdict=verdict, rule_ids=rule_ids
+        )
+        return {
+            "audit_id": audit_id,
+            "exit_code": exit_code,
+            "verdict": verdict,
+            "stdout": stdout,
+            "stderr": stderr,
+        }
+
+    def handle_request(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        req_id = request.get("id")
+        method = request.get("method", "")
+        params = request.get("params") or {}
+
+        if method == "notifications/initialized":
+            return None
+
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {
+                        "name": "opsairlock-mcp",
+                        "version": __version__,
+                    },
+                },
+            }
+
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "airlock_exec",
+                            "description": (
+                                "Execute a shell command on the remote server through "
+                                "OpsAirlock pre-execution guardrails, HITL approval, and audited SSH."
+                            ),
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "command": {
+                                        "type": "string",
+                                        "description": "Shell command to run on the target host.",
+                                    },
+                                    "timeout": {
+                                        "type": "integer",
+                                        "description": "Execution timeout in seconds (default 30).",
+                                        "default": 30,
+                                    },
+                                },
+                                "required": ["command"],
+                            },
+                        },
+                        {
+                            "name": "airlock_status",
+                            "description": (
+                                "Inspect current OpsAirlock MCP session boundary, router status, and audit log path."
+                            ),
+                            "inputSchema": {"type": "object", "properties": {}},
+                        },
+                    ]
+                },
+            }
+
+        if method == "tools/call":
+            tool_name = params.get("name")
+            args = params.get("arguments") or {}
+            if tool_name == "airlock_status":
+                status_payload = {
+                    "host": self.host,
+                    "ssh_port": self.ssh_port,
+                    "user": self.user,
+                    "target": self.target,
+                    "router_configured": self.approval_client.is_configured,
+                    "audit_log_path": str(self.audit_log),
+                }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(status_payload, indent=2)}]
+                    },
+                }
+            if tool_name == "airlock_exec":
+                command = str(args.get("command", "")).strip()
+                if not command:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Missing required argument 'command'."},
+                    }
+                timeout = int(args.get("timeout", 30))
+                exec_res = self.execute_remote_command(command, timeout=timeout)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(exec_res, indent=2)}],
+                        "isError": exec_res["exit_code"] != 0,
+                    },
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
+            }
+
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    def serve_stdio(
+        self,
+        stdin: Optional[IO[str]] = None,
+        stdout: Optional[IO[str]] = None,
+    ) -> None:
+        in_stream = stdin or sys.stdin
+        out_stream = stdout or sys.stdout
+        for raw_line in in_stream:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError:
+                err = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Parse error"},
+                }
+                out_stream.write(json.dumps(err) + "\n")
+                out_stream.flush()
+                continue
+            resp = self.handle_request(req)
+            if resp is not None:
+                out_stream.write(json.dumps(resp) + "\n")
+                out_stream.flush()
+
+
+def main() -> int:
+    server = OpsAirlockMCPServer()
+    server.serve_stdio()
+    return 0

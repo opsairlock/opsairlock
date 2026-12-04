@@ -1,0 +1,85 @@
+import io
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from opsairlock.cli import main
+from opsairlock.sandbox import apply_sandbox_plan, build_sandbox_plan, teardown_sandbox_user
+
+
+class TestInstallPackagingAndRealSandbox(unittest.TestCase):
+    def test_pyproject_and_install_script_present(self):
+        root = Path(__file__).resolve().parent.parent
+        pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('name = "opsairlock"', pyproject)
+        self.assertIn('version = "0.1.0"', pyproject)
+        self.assertIn('dependencies = []', pyproject)
+        self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
+        self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
+        self.assertTrue((root / "install.sh").exists())
+
+    def test_unified_install_command_generates_systemd_unit_and_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_home = os.environ.get("OPSAIRLOCK_HOME")
+            os.environ["OPSAIRLOCK_HOME"] = tmp
+            try:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = main([
+                        "install",
+                        "--host", "bastion.demo.local",
+                        "--proxy", "caddy",
+                        "--channel", "slack",
+                        "--token", "oar_preissued_tok",
+                        "--non-interactive",
+                        "--dry-run",
+                    ])
+                self.assertEqual(rc, 0)
+                out = buf.getvalue()
+                self.assertIn("Setup complete!", out)
+                self.assertIn("/airlock", out)
+                unit_file = Path(tmp) / "opsairlock-daemon.service"
+                self.assertTrue(unit_file.exists())
+                self.assertIn("ExecStart=/usr/local/bin/opsairlock daemon", unit_file.read_text(encoding="utf-8"))
+                env_txt = (Path(tmp) / ".env.airlock").read_text(encoding="utf-8")
+                self.assertIn("OPSAIRLOCK_ROUTER_TOKEN=oar_preissued_tok", env_txt)
+            finally:
+                if old_home is None:
+                    os.environ.pop("OPSAIRLOCK_HOME", None)
+                else:
+                    os.environ["OPSAIRLOCK_HOME"] = old_home
+
+    def test_sandbox_apply_and_teardown_commands(self):
+        plan = build_sandbox_plan("deploy", "human-ops-z9", workdir="/srv/n8n", service_unit="caddy")
+        calls = []
+        apply_sandbox_plan(
+            plan,
+            bastion_pubkey="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey opsairlock",
+            runner=lambda cmd, input_text=None: calls.append((cmd, input_text)),
+        )
+        flat = [" ".join(c[0]) for c in calls]
+        self.assertTrue(any("useradd" in line for line in flat))
+        self.assertTrue(any("/etc/sudoers.d/opsairlock-human-ops-z9" in line for line in flat))
+        self.assertTrue(any("/home/human-ops-z9/.ssh/authorized_keys" in line for line in flat))
+
+        td_calls = []
+        teardown_sandbox_user("human-ops-z9", runner=lambda cmd: td_calls.append(" ".join(cmd)))
+        self.assertTrue(any("usermod -L human-ops-z9" in line for line in td_calls))
+        self.assertTrue(any("rm -f /etc/sudoers.d/opsairlock-human-ops-z9" in line for line in td_calls))
+
+
+
+    def test_symlink_realpath_and_uninstall_dry_run(self):
+        root = Path(__file__).resolve().parent.parent
+        bin_txt = (root / "bin" / "opsairlock").read_text(encoding="utf-8")
+        self.assertIn("os.path.realpath(__file__)", bin_txt)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["uninstall", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("uninstalled", buf.getvalue())
+
+if __name__ == "__main__":
+    unittest.main()

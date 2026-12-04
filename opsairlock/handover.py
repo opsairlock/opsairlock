@@ -1,0 +1,90 @@
+"""Render copy-pasteable Human & Agent handover cards."""
+
+from __future__ import annotations
+
+import json
+from typing import Optional
+
+from . import PRODUCT_NAME, PRODUCT_URL
+
+
+def render_human_handover(
+    base_url: str,
+    username: str,
+    password: str,
+    target: str,
+    expires_at: str,
+    profile: str = "readonly",
+    workdir: Optional[str] = None,
+    note: str = "",
+) -> str:
+    web_ssh_url = f"{base_url.rstrip('/')}/@warpgate"
+    scope = f"{profile} ({workdir})" if workdir else profile
+    purpose = f"\nPurpose      : {note}" if note else ""
+    return f"""============================================================
+  {PRODUCT_NAME} — Temporary Contractor Access Pass (Web SSH)
+============================================================
+Web SSH URL  : {web_ssh_url}
+Username     : {username}
+Password     : {password}
+Target Host  : {target}
+Sandbox      : {scope}
+Auto-Expires : {expires_at} (UTC){purpose}
+
+How to connect:
+  1. Open the Web SSH URL in your browser and sign in.
+  2. Click target '{target}' to open the browser terminal.
+  3. Notice: All commands and terminal output are recorded for security audit.
+
+Secured by {PRODUCT_NAME} ({PRODUCT_URL})
+============================================================"""
+
+
+def render_agent_handover(
+    host: str,
+    ssh_port: int,
+    username: str,
+    password: str,
+    target: str,
+    expires_at: str,
+    profile: str = "readonly",
+    workdir: Optional[str] = None,
+    router_url: str = "",
+    router_token: str = "",
+    note: str = "",
+) -> str:
+    ssh_cmd = f"ssh -p {ssh_port} {username}:{target}@{host}"
+    mcp_env = {
+        "OPSAIRLOCK_HOST": host,
+        "OPSAIRLOCK_SSH_PORT": str(ssh_port),
+        "OPSAIRLOCK_USER": username,
+        "OPSAIRLOCK_TARGET": target,
+    }
+    if router_url and router_token:
+        mcp_env["OPSAIRLOCK_ROUTER_URL"] = router_url
+        mcp_env["OPSAIRLOCK_ROUTER_TOKEN"] = router_token
+
+    mcp_block = json.dumps(
+        {"mcpServers": {"opsairlock": {"command": "uvx", "args": ["--from", "opsairlock", "opsairlock-mcp"], "env": mcp_env}}},
+        indent=2,
+    )
+    scope = f"{profile} ({workdir})" if workdir else profile
+    purpose = f"\nPurpose      : {note}" if note else ""
+    return f"""============================================================
+  {PRODUCT_NAME} — Temporary AI Agent Access Pass
+============================================================
+Username     : {username}
+Password     : {password}
+Target Host  : {target}
+Sandbox      : {scope}
+Auto-Expires : {expires_at} (UTC){purpose}
+
+Option 1 — Standard SSH (Claude Code / Codex / CLI Agents):
+  {ssh_cmd}
+
+Option 2 — MCP Server Config (Claude Desktop / Cursor / .mcp.json):
+{mcp_block}
+
+Notice: High-risk commands trigger human approval (or fail closed) and all actions are audited.
+Secured by {PRODUCT_NAME} ({PRODUCT_URL})
+============================================================"""
