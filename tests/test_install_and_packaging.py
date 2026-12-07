@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.3.0"', pyproject)
+        self.assertIn('version = "0.3.1"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.3.0")
-        self.assertEqual(sj["packages"][0]["version"], "0.3.0")
+        self.assertEqual(sj["version"], "0.3.1")
+        self.assertEqual(sj["packages"][0]["version"], "0.3.1")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -253,6 +253,49 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
             bad_out = execute_mcp_command(["agent-ops-revoked", "10", "df -h"], registry=reg)
             self.assertEqual(bad_out["status"], "FAILED")
             self.assertIn("126", bad_out["result_text"])
+
+
+    def test_approval_client_execute_via_router_real_http_roundtrip(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from opsairlock.approval import ApprovalClient
+
+        seen = {"auth_headers": []}
+
+        class MockRouterHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                seen["auth_headers"].append(self.headers.get("Authorization"))
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"exec_id": "cmd_test1", "status": "PENDING", "echo": body}).encode("utf-8"))
+
+            def do_GET(self):
+                seen["auth_headers"].append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                payload = json.dumps({"exit_code": 0, "stdout": "Filesystem / 20G\n", "stderr": ""})
+                self.wfile.write(json.dumps({"exec_id": "cmd_test1", "status": "COMPLETED", "result_text": payload}).encode("utf-8"))
+
+        srv = HTTPServer(("127.0.0.1", 0), MockRouterHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            ac = ApprovalClient(router_url=f"http://127.0.0.1:{srv.server_address[1]}", router_token="oar_live_tok")
+            res = ac.execute_via_router(actor="agent-ops-1", command="df -h", timeout=10, poll_interval=0.05)
+            self.assertEqual(res["exit_code"], 0)
+            self.assertIn("Filesystem / 20G", res["stdout"])
+            self.assertEqual(seen["auth_headers"], ["Bearer oar_live_tok", "Bearer oar_live_tok"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 if __name__ == "__main__":
     unittest.main()

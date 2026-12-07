@@ -234,7 +234,7 @@ class ApprovalClient:
                 "POST",
                 "/api/v1/mcp/exec",
                 payload={"actor": actor, "command": command, "timeout": int(timeout)},
-                auth=True,
+                with_auth=True,
             )
         except Exception as exc:
             return {
@@ -254,7 +254,7 @@ class ApprovalClient:
         deadline = time.monotonic() + max(15.0, float(timeout) + 15.0)
         while time.monotonic() < deadline:
             try:
-                status_resp = self._request("GET", f"/api/v1/mcp/exec/{exec_id}", auth=True)
+                status_resp = self._request("GET", f"/api/v1/mcp/exec/{exec_id}", with_auth=True)
             except Exception as exc:
                 return {
                     "exit_code": 1,
