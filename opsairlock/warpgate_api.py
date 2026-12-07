@@ -168,6 +168,23 @@ class WarpgateClient:
         )
         return user
 
+    def add_public_key_credential(
+        self,
+        user_id: str,
+        openssh_public_key: str,
+        label: str = "opsairlock-ephemeral",
+    ) -> Dict[str, Any]:
+        """Register an OpenSSH public key credential on a Warpgate 0.30+ user."""
+        self.ensure_login()
+        return self._request(
+            "POST",
+            f"/@warpgate/admin/api/users/{user_id}/credentials/public-keys",
+            {
+                "label": label,
+                "openssh_public_key": openssh_public_key.strip(),
+            },
+        )
+
     def delete_user_by_name(self, username: str) -> bool:
         """Delete user (instant Kill Switch); recordings remain intact on disk."""
         self.ensure_login()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import re
 import os
 import secrets
 import subprocess
@@ -41,12 +43,57 @@ class OpsAirlockMCPServer:
         self.user = _clean(user or os.environ.get("OPSAIRLOCK_USER", "agent-ops"))
         self.target = _clean(target or os.environ.get("OPSAIRLOCK_TARGET", "prod-server"))
         self.transport = _clean(os.environ.get("OPSAIRLOCK_TRANSPORT", "auto")).lower()
+        self.ssh_key_path = _clean(os.environ.get("OPSAIRLOCK_SSH_KEY_PATH", ""))
+        self.ssh_key_b64 = _clean(os.environ.get("OPSAIRLOCK_SSH_KEY_B64", ""))
         self.audit_log = audit_log or mcp_audit_log_path()
         self.approval_client = approval_client or ApprovalClient(server_label=self.target)
         if dry_run is None:
             self.dry_run = os.environ.get("OPSAIRLOCK_DRY_RUN", "0") == "1"
         else:
             self.dry_run = dry_run
+
+    def _resolve_ssh_key_path(self) -> Optional[str]:
+        """Return an explicit SSH private key path for direct_ssh (-i / IdentitiesOnly=yes)."""
+        if self.ssh_key_path:
+            expanded = str(Path(self.ssh_key_path).expanduser())
+            if os.path.isfile(expanded):
+                return expanded
+        if self.ssh_key_b64:
+            try:
+                raw_key = base64.b64decode(self.ssh_key_b64.encode("ascii"))
+            except Exception:
+                return None
+            safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", self.user or "agent")[:48]
+            keys_dir = self.audit_log.parent / "keys"
+            keys_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(keys_dir, 0o700)
+            except OSError:
+                pass
+            key_file = keys_dir / f"{safe_user}.key"
+            key_file.write_bytes(raw_key)
+            try:
+                os.chmod(key_file, 0o600)
+            except OSError:
+                pass
+            return str(key_file)
+        return None
+
+    def _build_direct_ssh_cmd(self, command: str) -> List[str]:
+        cmd = [
+            "ssh",
+            "-p",
+            str(self.ssh_port),
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "BatchMode=yes",
+        ]
+        key_path = self._resolve_ssh_key_path()
+        if key_path:
+            cmd.extend(["-i", key_path, "-o", "IdentitiesOnly=yes"])
+        cmd.extend([f"{self.user}:{self.target}@{self.host}", "--", command])
+        return cmd
 
     def _append_audit_entry(
         self,
@@ -124,18 +171,7 @@ class OpsAirlockMCPServer:
             stderr = str(r_res.get("stderr", ""))
             exit_code = int(r_res.get("exit_code", 1))
         else:
-            ssh_cmd = [
-                "ssh",
-                "-p",
-                str(self.ssh_port),
-                "-o",
-                "StrictHostKeyChecking=accept-new",
-                "-o",
-                "BatchMode=yes",
-                f"{self.user}:{self.target}@{self.host}",
-                "--",
-                command,
-            ]
+            ssh_cmd = self._build_direct_ssh_cmd(command)
             try:
                 proc = subprocess.run(
                     ssh_cmd,
@@ -240,6 +276,7 @@ class OpsAirlockMCPServer:
                     "target": self.target,
                     "router_configured": self.approval_client.is_configured,
                     "transport": "router_https_443" if (self.approval_client.is_configured and self.transport != "ssh") else "direct_ssh",
+                    "ssh_key_configured": bool(self._resolve_ssh_key_path()),
                     "audit_log_path": str(self.audit_log),
                 }
                 return {

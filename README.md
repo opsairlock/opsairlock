@@ -62,6 +62,16 @@ Use this if you want direct access on your own VPS port without Caddy:
    ```
    *(Or pre-configure `~/.opsairlock/.env.airlock` with `PROXY_MODE=standalone`, `EXTERNAL_PORT=8080`, and `EXTERNAL_HOST=<YOUR_VPS_IP_OR_DOMAIN>`, then run `opsairlock install`.)*
 
+## Security & Trust Boundary
+
+We document what OpsAirlock sees — and does not see — in each mode:
+
+- **Zero-Port Router Mode (`PROXY_MODE=router`, Default)**:
+  - Your VPS opens **zero inbound ports**. All traffic runs outbound over TLS 1.3 (HTTPS 443).
+  - The hosted Approval Router transiently relays Slack approval cards and MCP command/output payloads in memory/short-lived queue. It **never** stores your SSH private keys, never holds `root` access, and all OS sandboxes, session recordings, and audit logs remain strictly on your VPS.
+- **Self-Hosted Direct Port Mode (`PROXY_MODE=standalone` / `caddy`)**:
+  - Control plane (grant/revoke/audit & high-risk Slack approval popups) can stay in Slack, while **100% of Web SSH and MCP `direct_ssh` command/output traffic goes directly to your VPS** with end-to-end SSH encryption and auto-provisioned single-use Ed25519 keys — the Router never sees your commands or output.
+
 ## How OpsAirlock Compares
 
 | Solution | Best For | Why Teams Pick OpsAirlock Instead |

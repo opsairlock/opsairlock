@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import tempfile
 import json
 import os
 import secrets
@@ -293,6 +295,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _generate_ephemeral_ed25519_keypair(comment: str) -> tuple[str, str]:
+    """Generate a single-use Ed25519 keypair in a temp dir; returns (priv_b64, pub_line)."""
+    with tempfile.TemporaryDirectory(prefix="opsairlock-key-") as tmp:
+        key_file = Path(tmp) / "id_ed25519"
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(key_file)],
+            check=True,
+        )
+        priv_bytes = key_file.read_bytes()
+        pub_line = (Path(f"{key_file}.pub")).read_text(encoding="utf-8").strip()
+        return base64.b64encode(priv_bytes).decode("ascii"), pub_line
+
+
 def _cmd_grant(args: argparse.Namespace) -> int:
     home = get_home()
     env = load_env(home)
@@ -314,6 +330,11 @@ def _cmd_grant(args: argparse.Namespace) -> int:
         workdir=args.workdir,
         service_unit=args.service,
     )
+    is_direct_mode = env.get("PROXY_MODE", "router") != "router"
+    ephemeral_priv_b64 = ""
+    ephemeral_pub = ""
+    if mode == "agent" and is_direct_mode and not args.dry_run:
+        ephemeral_priv_b64, ephemeral_pub = _generate_ephemeral_ed25519_keypair(f"opsairlock-{username}")
 
     if not args.dry_run:
         if mode == "agent" and env.get("PROXY_MODE", "router") != "router":
@@ -346,7 +367,13 @@ def _cmd_grant(args: argparse.Namespace) -> int:
             username=str(sandbox_plan["os_user"]),
         )
         client.bind_target_role(tgt["id"], role["id"])
-        client.create_scoped_user(username, password, role["id"])
+        wg_user = client.create_scoped_user(username, password, role["id"])
+        if mode == "agent" and is_direct_mode and ephemeral_pub:
+            client.add_public_key_credential(
+                wg_user["id"],
+                ephemeral_pub,
+                label=f"opsairlock-{username}",
+            )
 
     registry = GrantRegistry()
     record = registry.add_grant(
@@ -388,6 +415,8 @@ def _cmd_grant(args: argparse.Namespace) -> int:
             router_url=env.get("OPSAIRLOCK_ROUTER_URL", ""),
             router_token=env.get("OPSAIRLOCK_ROUTER_TOKEN", ""),
             note=args.note or "",
+            direct_transport=is_direct_mode,
+            ssh_key_b64=ephemeral_priv_b64,
         )
     print(card)
     print(f"Auto-revoke scheduler: {sched.get('scheduler')}")

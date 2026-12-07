@@ -52,6 +52,8 @@ def render_agent_handover(
     router_url: str = "",
     router_token: str = "",
     note: str = "",
+    direct_transport: bool = False,
+    ssh_key_b64: str = "",
 ) -> str:
     ssh_cmd = f"ssh -p {ssh_port} {username}:{target}@{host}"
     mcp_env = {
@@ -63,12 +65,16 @@ def render_agent_handover(
     if router_url and router_token:
         mcp_env["OPSAIRLOCK_ROUTER_URL"] = router_url
         mcp_env["OPSAIRLOCK_ROUTER_TOKEN"] = router_token
+    if direct_transport:
+        mcp_env["OPSAIRLOCK_TRANSPORT"] = "ssh"
+    if ssh_key_b64:
+        mcp_env["OPSAIRLOCK_SSH_KEY_B64"] = ssh_key_b64
 
     mcp_block = json.dumps(
         {"mcpServers": {"opsairlock": {"command": "uvx", "args": ["--from", "opsairlock", "opsairlock-mcp"], "env": mcp_env}}},
         indent=2,
     )
-    is_router_mode = bool(router_url and router_token) and host.startswith("s-") and host.endswith(".opsairlock.com")
+    is_router_mode = (not direct_transport) and bool(router_url and router_token) and host.startswith("s-") and host.endswith(".opsairlock.com")
     if is_router_mode:
         options_section = (
             "MCP Server Config (Cursor / Claude Code / Trae / .mcp.json — Zero-Port HTTPS 443):\n"

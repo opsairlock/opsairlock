@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.3.2"', pyproject)
+        self.assertIn('version = "0.3.3"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.3.2")
-        self.assertEqual(sj["packages"][0]["version"], "0.3.2")
+        self.assertEqual(sj["version"], "0.3.3")
+        self.assertEqual(sj["packages"][0]["version"], "0.3.3")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -329,6 +329,70 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
             expires_at="2026-12-08T00:00:00Z",
         )
         self.assertIn("ssh -p 2222", card_direct)
+
+
+    def test_direct_ssh_ephemeral_key_identities_only_and_warpgate_pubkey_api(self):
+        import base64
+        from unittest.mock import MagicMock
+        from opsairlock.handover import render_agent_handover
+        from opsairlock.mcp_server import OpsAirlockMCPServer
+        from opsairlock.warpgate_api import WarpgateClient
+
+        wg = WarpgateClient("https://127.0.0.1:8080", admin_password="pw")
+        wg._authenticated = True
+        wg._request = MagicMock(return_value={"id": "pk-1"})
+        wg.add_public_key_credential("usr-123", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest comment", label="opsairlock-agent")
+        wg._request.assert_called_once_with(
+            "POST",
+            "/@warpgate/admin/api/users/usr-123/credentials/public-keys",
+            {"label": "opsairlock-agent", "openssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest comment"},
+        )
+
+        fake_b64 = base64.b64encode(b"-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE\n-----END OPENSSH PRIVATE KEY-----\n").decode("ascii")
+        card = render_agent_handover(
+            host="203.0.113.10",
+            ssh_port=3000,
+            username="agent-ops-z1",
+            password="pw",
+            target="prod-server",
+            expires_at="2026-12-08T00:00:00Z",
+            router_url="https://router.opsairlock.com",
+            router_token="oar_tok",
+            direct_transport=True,
+            ssh_key_b64=fake_b64,
+        )
+        self.assertIn('"OPSAIRLOCK_TRANSPORT": "ssh"', card)
+        self.assertIn('"OPSAIRLOCK_SSH_KEY_B64":', card)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_b64 = os.environ.get("OPSAIRLOCK_SSH_KEY_B64")
+            old_tr = os.environ.get("OPSAIRLOCK_TRANSPORT")
+            os.environ["OPSAIRLOCK_SSH_KEY_B64"] = fake_b64
+            os.environ["OPSAIRLOCK_TRANSPORT"] = "ssh"
+            try:
+                srv = OpsAirlockMCPServer(
+                    host="203.0.113.10",
+                    ssh_port=3000,
+                    user="agent-ops-z1",
+                    target="prod-server",
+                    audit_log=Path(tmp) / "mcp-audit.jsonl",
+                )
+                cmd = srv._build_direct_ssh_cmd("df -h")
+                self.assertIn("-i", cmd)
+                self.assertIn("IdentitiesOnly=yes", cmd)
+                key_idx = cmd.index("-i") + 1
+                key_path = Path(cmd[key_idx])
+                self.assertTrue(key_path.exists())
+                self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
+            finally:
+                if old_b64 is None:
+                    os.environ.pop("OPSAIRLOCK_SSH_KEY_B64", None)
+                else:
+                    os.environ["OPSAIRLOCK_SSH_KEY_B64"] = old_b64
+                if old_tr is None:
+                    os.environ.pop("OPSAIRLOCK_TRANSPORT", None)
+                else:
+                    os.environ["OPSAIRLOCK_TRANSPORT"] = old_tr
 
 if __name__ == "__main__":
     unittest.main()
