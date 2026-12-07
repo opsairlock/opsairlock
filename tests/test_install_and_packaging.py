@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.3.1"', pyproject)
+        self.assertIn('version = "0.3.2"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.3.1")
-        self.assertEqual(sj["packages"][0]["version"], "0.3.1")
+        self.assertEqual(sj["version"], "0.3.2")
+        self.assertEqual(sj["packages"][0]["version"], "0.3.2")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -296,6 +296,39 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+    def test_cross_platform_tls_context_and_router_handover_omits_2222(self):
+        from opsairlock.approval import OS_CA_BUNDLE_CANDIDATES, build_tls_context
+        from opsairlock.handover import render_agent_handover
+
+        self.assertIn("/etc/ssl/cert.pem", OS_CA_BUNDLE_CANDIDATES)
+        self.assertIn("/etc/ssl/certs/ca-certificates.crt", OS_CA_BUNDLE_CANDIDATES)
+        ctx = build_tls_context()
+        self.assertGreater(ctx.cert_store_stats().get("x509_ca", 0), 0)
+
+        card_router = render_agent_handover(
+            host="s-abc123.opsairlock.com",
+            ssh_port=2222,
+            username="agent-ops-1",
+            password="pw",
+            target="prod-server",
+            expires_at="2026-12-08T00:00:00Z",
+            router_url="https://router.opsairlock.com",
+            router_token="oar_tok",
+        )
+        self.assertIn("Zero-Port HTTPS 443", card_router)
+        self.assertNotIn("ssh -p 2222", card_router)
+
+        card_direct = render_agent_handover(
+            host="203.0.113.10",
+            ssh_port=2222,
+            username="agent-ops-1",
+            password="pw",
+            target="prod-server",
+            expires_at="2026-12-08T00:00:00Z",
+        )
+        self.assertIn("ssh -p 2222", card_direct)
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,12 +4,70 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
+import sys
 import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
 from . import DEFAULT_ROUTER_URL, __version__
+
+
+OS_CA_BUNDLE_CANDIDATES = (
+    "/etc/ssl/cert.pem",                  # macOS / Alpine / OpenBSD
+    "/private/etc/ssl/cert.pem",          # macOS fallback
+    "/etc/ssl/certs/ca-certificates.crt", # Debian / Ubuntu / Alpine
+    "/etc/pki/tls/certs/ca-bundle.crt",   # RHEL / CentOS / Fedora / Rocky
+    "/etc/ssl/certs/ca-bundle.crt",       # Fedora / Amazon Linux
+    "/etc/ssl/ca-bundle.pem",             # SUSE / openSUSE
+    "/usr/local/share/certs/ca-root-nss.crt",  # FreeBSD
+)
+
+
+def build_tls_context(extra_candidates: Optional[List[str]] = None) -> ssl.SSLContext:
+    """Create a verified SSLContext that works out of the box on macOS, Windows, and Linux.
+
+    Handles standalone Python builds (such as uv/uvx on macOS or minimal Linux) whose
+    compiled-in OpenSSL CA path is missing, without requiring third-party packages.
+    """
+    ctx = ssl.create_default_context()
+    try:
+        loaded = int(ctx.cert_store_stats().get("x509_ca", 0))
+    except Exception:
+        loaded = 0
+
+    if loaded > 0:
+        return ctx
+
+    # Windows native certificate store fallback
+    if sys.platform == "win32":
+        try:
+            ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
+            if int(ctx.cert_store_stats().get("x509_ca", 0)) > 0:
+                return ctx
+        except Exception:
+            pass
+
+    # macOS & Linux standard OS CA bundle locations
+    candidates = list(extra_candidates or []) + list(OS_CA_BUNDLE_CANDIDATES)
+    for ca_path in candidates:
+        if ca_path and os.path.isfile(ca_path):
+            try:
+                ctx.load_verify_locations(cafile=ca_path)
+                if int(ctx.cert_store_stats().get("x509_ca", 0)) > 0:
+                    return ctx
+            except Exception:
+                continue
+
+    # Optional certifi fallback if present in host environment
+    try:
+        import certifi  # type: ignore
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+
+    return ctx
 
 
 class ApprovalClient:
@@ -55,7 +113,7 @@ class ApprovalClient:
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15, context=build_tls_context()) as resp:
             raw = resp.read().decode("utf-8").strip()
             return json.loads(raw) if raw else {}
 

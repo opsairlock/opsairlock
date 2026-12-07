@@ -19,7 +19,7 @@ from contextlib import redirect_stdout
 from typing import Callable, Dict, List, Optional
 
 from . import __version__
-from .approval import ApprovalClient
+from .approval import ApprovalClient, build_tls_context
 from .sandbox import sanitize_os_username
 from .ttl import GrantRegistry, parse_iso_utc, utc_now
 
@@ -147,7 +147,7 @@ def _bridge_ws_stream(client: ApprovalClient, local_base_url: str, item: Dict[st
 
         raw_router = socket.create_connection((router_host, router_port), timeout=10)
         if router_parsed.scheme == "https":
-            rctx = ssl.create_default_context()
+            rctx = build_tls_context()
             router_sock = rctx.wrap_socket(raw_router, server_hostname=router_host)
         else:
             router_sock = raw_router

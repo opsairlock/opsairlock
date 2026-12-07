@@ -68,6 +68,17 @@ def render_agent_handover(
         {"mcpServers": {"opsairlock": {"command": "uvx", "args": ["--from", "opsairlock", "opsairlock-mcp"], "env": mcp_env}}},
         indent=2,
     )
+    is_router_mode = bool(router_url and router_token) and host.startswith("s-") and host.endswith(".opsairlock.com")
+    if is_router_mode:
+        options_section = (
+            "MCP Server Config (Cursor / Claude Code / Trae / .mcp.json — Zero-Port HTTPS 443):\n"
+            f"{mcp_block}"
+        )
+    else:
+        options_section = (
+            f"Option 1 — Standard SSH (Claude Code / Codex / CLI Agents):\n  {ssh_cmd}\n\n"
+            f"Option 2 — MCP Server Config (Claude Desktop / Cursor / .mcp.json):\n{mcp_block}"
+        )
     scope = f"{profile} ({workdir})" if workdir else profile
     purpose = f"\nPurpose      : {note}" if note else ""
     return f"""============================================================
@@ -79,11 +90,7 @@ Target Host  : {target}
 Sandbox      : {scope}
 Auto-Expires : {expires_at} (UTC){purpose}
 
-Option 1 — Standard SSH (Claude Code / Codex / CLI Agents):
-  {ssh_cmd}
-
-Option 2 — MCP Server Config (Claude Desktop / Cursor / .mcp.json):
-{mcp_block}
+{options_section}
 
 Notice: High-risk commands trigger human approval (or fail closed) and all actions are audited.
 Secured by {PRODUCT_NAME} ({PRODUCT_URL})
