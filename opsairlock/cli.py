@@ -316,7 +316,7 @@ def _cmd_grant(args: argparse.Namespace) -> int:
     )
 
     if not args.dry_run:
-        if mode == "agent":
+        if mode == "agent" and env.get("PROXY_MODE", "router") != "router":
             paths = write_runtime_files(env, enable_agent_ssh=True, home=home)
             _sync_warpgate_yaml(home, env, enable_agent_ssh=True)
             subprocess.run(
@@ -547,11 +547,9 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     )
 
     def _show_link(info: Dict[str, Any]) -> None:
-        print("=== OpsAirlock 1-Click Pairing ===")
-        print(f"Open link (desktop click or scan QR): {info.get('pair_url')}")
-        if info.get("telegram_url"):
-            print(f"Direct Telegram link               : {info.get('telegram_url')}")
-        print("Waiting for confirmation on Telegram/Slack...")
+        print("=== OpsAirlock Slack Pairing ===")
+        print(f"Open link in browser to connect Slack: {info.get('pair_url')}")
+        print("Waiting for Slack authorization...")
 
     paired = client.start_pairing(channel_type=args.channel, on_pair_url=_show_link)
     env["OPSAIRLOCK_ROUTER_URL"] = router_url

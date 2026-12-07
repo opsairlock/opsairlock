@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.2.2"', pyproject)
+        self.assertIn('version = "0.3.0"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.2.2")
-        self.assertEqual(sj["packages"][0]["version"], "0.2.2")
+        self.assertEqual(sj["version"], "0.3.0")
+        self.assertEqual(sj["packages"][0]["version"], "0.3.0")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -201,6 +201,58 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         cli_src = (root / "opsairlock" / "cli.py").read_text(encoding="utf-8")
         self.assertNotIn('"enable", "--now"', cli_src)
         self.assertGreaterEqual(cli_src.count('"restart", "opsairlock-daemon.service"'), 2)
+
+
+    def test_mcp_exec_via_router_https_443_and_backtick_sanitization(self):
+        from unittest.mock import patch
+        from opsairlock.approval import ApprovalClient
+        from opsairlock.daemon import execute_mcp_command
+        from opsairlock.mcp_server import OpsAirlockMCPServer
+        from opsairlock.ttl import GrantRegistry
+
+        ac = ApprovalClient(
+            router_url="` https://router.opsairlock.com/ `",
+            router_token="`<oar_tok_123>`",
+            server_label="`prod-server`",
+        )
+        self.assertEqual(ac.router_url, "https://router.opsairlock.com")
+        self.assertEqual(ac.router_token, "oar_tok_123")
+        self.assertEqual(ac.server_label, "prod-server")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_path = Path(tmp) / "mcp-audit.jsonl"
+            srv = OpsAirlockMCPServer(
+                host="s-demo.opsairlock.com",
+                user="agent-ops-1",
+                target="prod-server",
+                audit_log=audit_path,
+                dry_run=False,
+                approval_client=ac,
+            )
+            with patch.object(
+                ac,
+                "execute_via_router",
+                return_value={"exit_code": 0, "stdout": "/dev/vda1 40G\n", "stderr": ""},
+            ) as mock_exec:
+                res = srv.execute_remote_command("df -h", timeout=10)
+            mock_exec.assert_called_once_with(actor="agent-ops-1", command="df -h", timeout=10)
+            self.assertEqual(res["transport"], "router_https_443")
+            self.assertEqual(res["exit_code"], 0)
+            self.assertIn("/dev/vda1 40G", res["stdout"])
+
+            reg = GrantRegistry(Path(tmp) / "grants.json")
+            reg.add_grant("agent-ops-1", "agent", "prod-server", "1h", profile="readonly")
+            ok_out = execute_mcp_command(
+                ["agent-ops-1", "10", "df -h"],
+                registry=reg,
+                command_runner=lambda u, c, t: {"exit_code": 0, "stdout": f"{u}:{c}", "stderr": ""},
+            )
+            self.assertEqual(ok_out["status"], "COMPLETED")
+            self.assertIn("agent-ops-1:df -h", ok_out["result_text"])
+
+            bad_out = execute_mcp_command(["agent-ops-revoked", "10", "df -h"], registry=reg)
+            self.assertEqual(bad_out["status"], "FAILED")
+            self.assertIn("126", bad_out["result_text"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,13 +23,16 @@ class ApprovalClient:
         poll_interval: float = 2.0,
         timeout_seconds: float = 120.0,
     ) -> None:
-        self.router_url = (
+        def _clean(val: str) -> str:
+            return val.strip(" \t\r\n`\"'<>")
+
+        self.router_url = _clean(
             router_url if router_url is not None else os.environ.get("OPSAIRLOCK_ROUTER_URL", "")
-        ).strip().rstrip("/")
-        self.router_token = (
+        ).rstrip("/")
+        self.router_token = _clean(
             router_token if router_token is not None else os.environ.get("OPSAIRLOCK_ROUTER_TOKEN", "")
-        ).strip()
-        self.server_label = (server_label or os.environ.get("OPSAIRLOCK_TARGET", "prod-server")).strip()
+        )
+        self.server_label = _clean(server_label or os.environ.get("OPSAIRLOCK_TARGET", "prod-server"))
         self.poll_interval = poll_interval
         self.timeout_seconds = timeout_seconds
 
@@ -211,3 +214,75 @@ class ApprovalClient:
             f"/api/v1/proxy/{req_id}/response",
             {"status": status, "headers": headers, "body_b64": body_b64},
         )
+
+    def execute_via_router(
+        self,
+        actor: str,
+        command: str,
+        timeout: int = 30,
+        poll_interval: float = 0.5,
+    ) -> Dict[str, Any]:
+        """Dispatch a sandboxed MCP shell command over HTTPS 443 via Approval Router."""
+        if not self.is_configured:
+            return {
+                "exit_code": 126,
+                "stdout": "",
+                "stderr": "OpsAirlock Router is not configured.",
+            }
+        try:
+            created = self._request(
+                "POST",
+                "/api/v1/mcp/exec",
+                payload={"actor": actor, "command": command, "timeout": int(timeout)},
+                auth=True,
+            )
+        except Exception as exc:
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": f"Failed to submit MCP command to Router: {exc}",
+            }
+
+        exec_id = str(created.get("exec_id", ""))
+        if not exec_id:
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": "Router did not return an exec_id.",
+            }
+
+        deadline = time.monotonic() + max(15.0, float(timeout) + 15.0)
+        while time.monotonic() < deadline:
+            try:
+                status_resp = self._request("GET", f"/api/v1/mcp/exec/{exec_id}", auth=True)
+            except Exception as exc:
+                return {
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": f"Router poll error while waiting for MCP output: {exc}",
+                }
+            st = str(status_resp.get("status", "PENDING")).upper()
+            if st in ("COMPLETED", "FAILED"):
+                raw_text = str(status_resp.get("result_text", "") or "")
+                try:
+                    parsed = json.loads(raw_text)
+                    if isinstance(parsed, dict) and "exit_code" in parsed:
+                        return {
+                            "exit_code": int(parsed.get("exit_code", 0)),
+                            "stdout": str(parsed.get("stdout", "")),
+                            "stderr": str(parsed.get("stderr", "")),
+                        }
+                except json.JSONDecodeError:
+                    pass
+                return {
+                    "exit_code": 0 if st == "COMPLETED" else 1,
+                    "stdout": raw_text if st == "COMPLETED" else "",
+                    "stderr": "" if st == "COMPLETED" else raw_text,
+                }
+            time.sleep(poll_interval)
+
+        return {
+            "exit_code": 124,
+            "stdout": "",
+            "stderr": f"Timed out waiting for VPS daemon to execute command ({timeout}s). Ensure opsairlock-daemon is running.",
+        }

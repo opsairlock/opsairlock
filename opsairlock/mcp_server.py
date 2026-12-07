@@ -33,10 +33,14 @@ class OpsAirlockMCPServer:
         dry_run: Optional[bool] = None,
         approval_client: Optional[ApprovalClient] = None,
     ) -> None:
-        self.host = host or os.environ.get("OPSAIRLOCK_HOST", "localhost")
-        self.ssh_port = ssh_port or int(os.environ.get("OPSAIRLOCK_SSH_PORT", "2222"))
-        self.user = user or os.environ.get("OPSAIRLOCK_USER", "agent-ops")
-        self.target = target or os.environ.get("OPSAIRLOCK_TARGET", "prod-server")
+        def _clean(val: str) -> str:
+            return val.strip(" \t\r\n`\"'<>")
+
+        self.host = _clean(host or os.environ.get("OPSAIRLOCK_HOST", "localhost"))
+        self.ssh_port = ssh_port or int(_clean(os.environ.get("OPSAIRLOCK_SSH_PORT", "2222")) or "2222")
+        self.user = _clean(user or os.environ.get("OPSAIRLOCK_USER", "agent-ops"))
+        self.target = _clean(target or os.environ.get("OPSAIRLOCK_TARGET", "prod-server"))
+        self.transport = _clean(os.environ.get("OPSAIRLOCK_TRANSPORT", "auto")).lower()
         self.audit_log = audit_log or mcp_audit_log_path()
         self.approval_client = approval_client or ApprovalClient(server_label=self.target)
         if dry_run is None:
@@ -104,10 +108,21 @@ class OpsAirlockMCPServer:
                     "stderr": decision.get("reason", "Blocked by OpsAirlock guardrail."),
                 }
 
+        transport_used = "dry_run" if self.dry_run else "direct_ssh"
         if self.dry_run:
             stdout = f"[dry-run] {self.user}:{self.target}@{self.host}:{self.ssh_port} $ {command}\n"
             stderr = ""
             exit_code = 0
+        elif self.approval_client.is_configured and self.transport != "ssh":
+            transport_used = "router_https_443"
+            r_res = self.approval_client.execute_via_router(
+                actor=self.user,
+                command=command,
+                timeout=timeout,
+            )
+            stdout = str(r_res.get("stdout", ""))
+            stderr = str(r_res.get("stderr", ""))
+            exit_code = int(r_res.get("exit_code", 1))
         else:
             ssh_cmd = [
                 "ssh",
@@ -148,6 +163,7 @@ class OpsAirlockMCPServer:
             "audit_id": audit_id,
             "exit_code": exit_code,
             "verdict": verdict,
+            "transport": transport_used,
             "stdout": stdout,
             "stderr": stderr,
         }
@@ -223,6 +239,7 @@ class OpsAirlockMCPServer:
                     "user": self.user,
                     "target": self.target,
                     "router_configured": self.approval_client.is_configured,
+                    "transport": "router_https_443" if (self.approval_client.is_configured and self.transport != "ssh") else "direct_ssh",
                     "audit_log_path": str(self.audit_log),
                 }
                 return {

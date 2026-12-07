@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import io
+import json
+import subprocess
 import socket
 import ssl
 import threading
@@ -18,6 +20,8 @@ from typing import Callable, Dict, List, Optional
 
 from . import __version__
 from .approval import ApprovalClient
+from .sandbox import sanitize_os_username
+from .ttl import GrantRegistry, parse_iso_utc, utc_now
 
 ALLOWED_REMOTE_ACTIONS = {"status", "doctor", "audit", "grant", "revoke"}
 
@@ -43,6 +47,74 @@ def execute_remote_action(
     except Exception as exc:
         return {"status": "FAILED", "result_text": f"Execution error: {exc}"}
 
+
+
+def execute_mcp_command(
+    args: List[str],
+    registry: Optional[GrantRegistry] = None,
+    command_runner: Optional[Callable[[str, str, int], Dict[str, object]]] = None,
+) -> Dict[str, str]:
+    """Execute a router-dispatched MCP command strictly inside an active, non-expired sandboxed agent user."""
+    if len(args) < 3:
+        payload = {"exit_code": 2, "stdout": "", "stderr": "Malformed mcp_exec arguments."}
+        return {"status": "FAILED", "result_text": json.dumps(payload)}
+
+    actor = str(args[0]).strip()
+    try:
+        timeout = max(1, min(int(args[1]), 120))
+    except ValueError:
+        timeout = 30
+    command = str(args[2])
+
+    reg = registry or GrantRegistry()
+    grants = reg.list_active()
+    active_grant = None
+    now = utc_now()
+    for g in grants:
+        if g.get("username") == actor and g.get("status") == "active":
+            try:
+                if parse_iso_utc(str(g["expires_at"])) > now:
+                    active_grant = g
+                    break
+            except Exception:
+                continue
+
+    if not active_grant:
+        payload = {
+            "exit_code": 126,
+            "stdout": "",
+            "stderr": f"OpsAirlock: agent grant '{actor}' is expired, revoked, or not found on this host.",
+        }
+        return {"status": "FAILED", "result_text": json.dumps(payload)}
+
+    os_user = sanitize_os_username(actor)
+    if command_runner is not None:
+        res = command_runner(os_user, command, timeout)
+        rc = int(res.get("exit_code", 1))
+        out = str(res.get("stdout", ""))[:16000]
+        err = str(res.get("stderr", ""))[:8000]
+        payload = {"exit_code": rc, "stdout": out, "stderr": err}
+        return {"status": "COMPLETED" if rc == 0 else "FAILED", "result_text": json.dumps(payload)}
+
+    try:
+        proc = subprocess.run(
+            ["sudo", "-n", "-u", os_user, "--", "bash", "-lc", command],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        payload = {
+            "exit_code": proc.returncode,
+            "stdout": proc.stdout[:16000],
+            "stderr": proc.stderr[:8000],
+        }
+        return {"status": "COMPLETED" if proc.returncode == 0 else "FAILED", "result_text": json.dumps(payload)}
+    except subprocess.TimeoutExpired:
+        payload = {"exit_code": 124, "stdout": "", "stderr": f"Command timed out after {timeout}s."}
+        return {"status": "FAILED", "result_text": json.dumps(payload)}
+    except Exception as exc:
+        payload = {"exit_code": 1, "stdout": "", "stderr": f"Sandbox execution failed: {exc}"}
+        return {"status": "FAILED", "result_text": json.dumps(payload)}
 
 
 def _bridge_ws_stream(client: ApprovalClient, local_base_url: str, item: Dict[str, object]) -> None:
@@ -159,7 +231,7 @@ def _proxy_one_request(client: ApprovalClient, local_base_url: str, external_hos
 def run_daemon_loop(
     client: ApprovalClient,
     cli_runner: Callable[[List[str]], int],
-    poll_interval: float = 2.0,
+    poll_interval: float = 1.0,
     once: bool = False,
     local_base_url: str = "https://127.0.0.1:8888",
     external_host: str = "",
@@ -183,7 +255,10 @@ def run_daemon_loop(
             cmd_id = str(cmd["cmd_id"])
             action = str(cmd.get("action", ""))
             args = list(cmd.get("args") or [])
-            res = execute_remote_action(action, args, cli_runner=cli_runner)
+            if action.strip().lower() == "mcp_exec":
+                res = execute_mcp_command(args)
+            else:
+                res = execute_remote_action(action, args, cli_runner=cli_runner)
             client.post_command_result(cmd_id, res["status"], res["result_text"])
             processed += 1
         if once:
