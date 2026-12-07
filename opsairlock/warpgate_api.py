@@ -185,6 +185,17 @@ class WarpgateClient:
             },
         )
 
+    def enable_ssh_auto_accept(self) -> None:
+        """Set Warpgate 0.30+ DB parameter ssh_host_key_verification='AutoAccept' for non-interactive MCP exec."""
+        self.ensure_login()
+        params = self._request("GET", "/@warpgate/admin/api/parameters")
+        if not isinstance(params, dict):
+            return
+        if params.get("ssh_host_key_verification") == "AutoAccept":
+            return
+        params["ssh_host_key_verification"] = "AutoAccept"
+        self._request("PUT", "/@warpgate/admin/api/parameters", params)
+
     def delete_user_by_name(self, username: str) -> bool:
         """Delete user (instant Kill Switch); recordings remain intact on disk."""
         self.ensure_login()

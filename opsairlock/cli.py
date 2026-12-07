@@ -352,6 +352,10 @@ def _cmd_grant(args: argparse.Namespace) -> int:
             admin_password=env.get("WARPGATE_ADMIN_PASSWORD", ""),
             verify_ssl=False,
         )
+        try:
+            client.enable_ssh_auto_accept()
+        except Exception:
+            pass
         key_proc = subprocess.run(
             ["docker", "exec", "opsairlock-core", "warpgate", "--config", "/data/warpgate.yaml", "client-keys"],
             capture_output=True, text=True, check=False,

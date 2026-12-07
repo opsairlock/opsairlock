@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.3.6"', pyproject)
+        self.assertIn('version = "0.3.7"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.3.6")
-        self.assertEqual(sj["packages"][0]["version"], "0.3.6")
+        self.assertEqual(sj["version"], "0.3.7")
+        self.assertEqual(sj["packages"][0]["version"], "0.3.7")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -417,6 +417,29 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
                     os.environ.pop("OPSAIRLOCK_HOME", None)
                 else:
                     os.environ["OPSAIRLOCK_HOME"] = old_home
+
+
+    def test_warpgate_enable_ssh_auto_accept_updates_parameters_api(self):
+        from unittest.mock import MagicMock
+        from opsairlock.warpgate_api import WarpgateClient
+
+        wg = WarpgateClient("https://127.0.0.1:8080", admin_password="pw")
+        wg._authenticated = True
+        calls = []
+
+        def fake_req(method, path, payload=None, allow_conflict=False):
+            calls.append((method, path, payload))
+            if method == "GET":
+                return {"allow_own_credential_management": True, "ssh_host_key_verification": "Prompt"}
+            return {}
+
+        wg._request = fake_req
+        wg.enable_ssh_auto_accept()
+        self.assertEqual(calls[0][0], "GET")
+        self.assertEqual(calls[0][1], "/@warpgate/admin/api/parameters")
+        self.assertEqual(calls[1][0], "PUT")
+        self.assertEqual(calls[1][1], "/@warpgate/admin/api/parameters")
+        self.assertEqual(calls[1][2]["ssh_host_key_verification"], "AutoAccept")
 
 if __name__ == "__main__":
     unittest.main()
