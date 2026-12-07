@@ -139,6 +139,8 @@ def patch_warpgate_yaml(
             out.append("  trust_x_forwarded_headers: true")
         elif section == "ssh" and enable_agent_ssh is not None and line.startswith("  enable:"):
             out.append(f"  enable: {'true' if enable_agent_ssh else 'false'}")
+        elif section == "ssh" and line.startswith("  host_key_verification:"):
+            out.append("  host_key_verification: auto-accept")
         else:
             out.append(line)
 

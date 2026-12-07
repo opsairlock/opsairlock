@@ -90,6 +90,7 @@ class TestProductionWarpgateContracts(unittest.TestCase):
             "  trust_x_forwarded_headers: false\n"
             "ssh:\n"
             "  enable: false\n"
+            "  host_key_verification: prompt\n"
         )
         patched = patch_warpgate_yaml(
             sample,
@@ -103,6 +104,7 @@ class TestProductionWarpgateContracts(unittest.TestCase):
         self.assertIn("  external_host: bastion.client.com", patched)
         self.assertIn("  trust_x_forwarded_headers: true", patched)
         self.assertIn("  enable: true", patched)
+        self.assertIn("  host_key_verification: auto-accept", patched)
 
     def test_authorized_keys_idempotent_and_locked_perms(self):
         with tempfile.TemporaryDirectory() as tmp:
