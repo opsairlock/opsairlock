@@ -330,6 +330,7 @@ def _cmd_grant(args: argparse.Namespace) -> int:
         workdir=args.workdir,
         service_unit=args.service,
     )
+    scoped_target = f"{target}-{sandbox_plan['os_user']}"
     is_direct_mode = env.get("PROXY_MODE", "router") != "router"
     ephemeral_priv_b64 = ""
     ephemeral_pub = ""
@@ -358,7 +359,6 @@ def _cmd_grant(args: argparse.Namespace) -> int:
         bastion_pub = next((ln for ln in key_proc.stdout.splitlines() if ln.startswith("ssh-ed25519 ")), None)
         apply_sandbox_plan(sandbox_plan, bastion_pubkey=bastion_pub)
 
-        scoped_target = f"{target}-{sandbox_plan['os_user']}"
         role = client.ensure_role(f"opsairlock-{scoped_target}")
         tgt = client.ensure_ssh_target(
             scoped_target,
@@ -396,7 +396,7 @@ def _cmd_grant(args: argparse.Namespace) -> int:
             base_url=build_base_url(env),
             username=username,
             password=password,
-            target=target,
+            target=scoped_target,
             expires_at=record["expires_at"],
             profile=profile,
             workdir=sandbox_plan["workdir"],
@@ -408,7 +408,7 @@ def _cmd_grant(args: argparse.Namespace) -> int:
             ssh_port=int(env.get("AGENT_SSH_PORT", DEFAULT_AGENT_SSH_PORT)),
             username=username,
             password=password,
-            target=target,
+            target=scoped_target,
             expires_at=record["expires_at"],
             profile=profile,
             workdir=sandbox_plan["workdir"],

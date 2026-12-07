@@ -87,6 +87,8 @@ class OpsAirlockMCPServer:
             "-o",
             "StrictHostKeyChecking=accept-new",
             "-o",
+            f"UserKnownHostsFile={self.audit_log.parent / 'known_hosts'}",
+            "-o",
             "BatchMode=yes",
         ]
         key_path = self._resolve_ssh_key_path()

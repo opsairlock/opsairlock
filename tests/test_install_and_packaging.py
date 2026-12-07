@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.3.3"', pyproject)
+        self.assertIn('version = "0.3.4"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.3.3")
-        self.assertEqual(sj["packages"][0]["version"], "0.3.3")
+        self.assertEqual(sj["version"], "0.3.4")
+        self.assertEqual(sj["packages"][0]["version"], "0.3.4")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -393,6 +393,30 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
                     os.environ.pop("OPSAIRLOCK_TRANSPORT", None)
                 else:
                     os.environ["OPSAIRLOCK_TRANSPORT"] = old_tr
+
+
+    def test_grant_agent_uses_scoped_warpgate_target_name(self):
+        import io
+        from contextlib import redirect_stdout
+        from opsairlock.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_home = os.environ.get("OPSAIRLOCK_HOME")
+            os.environ["OPSAIRLOCK_HOME"] = tmp
+            try:
+                self.assertEqual(cli_main(["install", "--proxy", "standalone", "--host", "203.0.113.10", "--port", "8080", "--agent-ssh-port", "3000", "--skip-connect", "--dry-run"]), 0)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["grant", "agent", "--name", "z9", "--ttl", "1h", "--dry-run"])
+                self.assertEqual(rc, 0)
+                out = buf.getvalue()
+                self.assertIn('"OPSAIRLOCK_TARGET": "prod-server-agent-ops-z9"', out)
+                self.assertIn("agent-ops-z9:prod-server-agent-ops-z9@203.0.113.10", out)
+            finally:
+                if old_home is None:
+                    os.environ.pop("OPSAIRLOCK_HOME", None)
+                else:
+                    os.environ["OPSAIRLOCK_HOME"] = old_home
 
 if __name__ == "__main__":
     unittest.main()
