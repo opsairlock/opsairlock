@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.3.10"', pyproject)
+        self.assertIn('version = "0.3.11"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.3.10")
-        self.assertEqual(sj["packages"][0]["version"], "0.3.10")
+        self.assertEqual(sj["version"], "0.3.11")
+        self.assertEqual(sj["packages"][0]["version"], "0.3.11")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -475,6 +475,20 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
                     os.environ.pop("OPSAIRLOCK_HOME", None)
                 else:
                     os.environ["OPSAIRLOCK_HOME"] = old_home
+
+
+
+    def test_glama_smithery_and_dockerfile_metadata_present(self):
+        import json
+        root = Path(__file__).resolve().parent.parent
+        glama = json.loads((root / "glama.json").read_text(encoding="utf-8"))
+        self.assertEqual(glama["$schema"], "https://glama.ai/mcp/schemas/server.json")
+        self.assertIn("wu00112238", glama["maintainers"])
+        smithery = (root / "smithery.yaml").read_text(encoding="utf-8")
+        self.assertIn("type: stdio", smithery)
+        self.assertIn("opsairlock-mcp", smithery)
+        dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn('ENTRYPOINT ["opsairlock-mcp"]', dockerfile)
 
 if __name__ == "__main__":
     unittest.main()

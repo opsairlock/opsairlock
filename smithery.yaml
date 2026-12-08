@@ -1,0 +1,39 @@
+# Smithery configuration file: https://smithery.ai/docs/build/publish
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    required:
+      - OPSAIRLOCK_USER
+      - OPSAIRLOCK_ROUTER_TOKEN
+    properties:
+      OPSAIRLOCK_ROUTER_URL:
+        type: string
+        default: "https://router.opsairlock.com"
+        description: "OpsAirlock Approval Router URL"
+      OPSAIRLOCK_ROUTER_TOKEN:
+        type: string
+        description: "Paired server router token (from Slack AI Agent MCP Pass)"
+      OPSAIRLOCK_USER:
+        type: string
+        description: "Temporary sandboxed agent username (e.g. agent-ops-xxxx)"
+      OPSAIRLOCK_TARGET:
+        type: string
+        description: "Scoped Warpgate target name (e.g. prod-server-agent-ops-xxxx)"
+      OPSAIRLOCK_TRANSPORT:
+        type: string
+        default: "router"
+        description: "Transport mode: 'router' (zero-port HTTPS) or 'ssh' (direct SSH)"
+  commandFunction:
+    |-
+    (config) => ({
+      command: 'uvx',
+      args: ['--from', 'opsairlock', 'opsairlock-mcp'],
+      env: {
+        OPSAIRLOCK_ROUTER_URL: config.OPSAIRLOCK_ROUTER_URL || 'https://router.opsairlock.com',
+        OPSAIRLOCK_ROUTER_TOKEN: config.OPSAIRLOCK_ROUTER_TOKEN,
+        OPSAIRLOCK_USER: config.OPSAIRLOCK_USER,
+        OPSAIRLOCK_TARGET: config.OPSAIRLOCK_TARGET || '',
+        OPSAIRLOCK_TRANSPORT: config.OPSAIRLOCK_TRANSPORT || 'router',
+      }
+    })
