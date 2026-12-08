@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.3.8"', pyproject)
+        self.assertIn('version = "0.3.9"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.3.8")
-        self.assertEqual(sj["packages"][0]["version"], "0.3.8")
+        self.assertEqual(sj["version"], "0.3.9")
+        self.assertEqual(sj["packages"][0]["version"], "0.3.9")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -463,6 +463,9 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
                 self.assertIn("Residual processes", out)
                 self.assertIn("Temp sudoers rules", out)
                 self.assertIn("Listening ports", out)
+                from opsairlock.sandbox import teardown_sandbox_user
+                cmds = teardown_sandbox_user("human-ops-test", runner=lambda c: None)
+                self.assertIn(["sudo", "userdel", "-r", "human-ops-test"], cmds)
             finally:
                 if old_home is None:
                     os.environ.pop("OPSAIRLOCK_HOME", None)

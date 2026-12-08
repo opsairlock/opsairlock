@@ -461,7 +461,7 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
             client.delete_user_by_name(uname)
             teardown_sandbox_user(sanitize_os_username(uname))
         registry.mark_revoked(uname)
-        print(f"Revoked access for '{uname}'. Temporary OS account locked; recordings preserved.")
+        print(f"Revoked access for '{uname}'. Temporary OS account deleted; recordings preserved.")
 
     if not registry.has_active_agent_grants() and env:
         paths = write_runtime_files(env, enable_agent_ssh=False, home=home)

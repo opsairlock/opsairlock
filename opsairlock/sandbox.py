@@ -159,6 +159,7 @@ def teardown_sandbox_user(os_user: str, runner=None) -> List[List[str]]:
         ["sudo", "usermod", "-L", safe_user],
         ["sudo", "pkill", "-u", safe_user],
         ["sudo", "rm", "-f", f"/etc/sudoers.d/opsairlock-{safe_user}"],
+        ["sudo", "userdel", "-r", safe_user],
     ]
     for cmd in cmds:
         run(cmd)
