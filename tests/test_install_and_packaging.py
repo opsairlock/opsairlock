@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.3.7"', pyproject)
+        self.assertIn('version = "0.3.8"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.3.7")
-        self.assertEqual(sj["packages"][0]["version"], "0.3.7")
+        self.assertEqual(sj["version"], "0.3.8")
+        self.assertEqual(sj["packages"][0]["version"], "0.3.8")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -440,6 +440,34 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         self.assertEqual(calls[1][0], "PUT")
         self.assertEqual(calls[1][1], "/@warpgate/admin/api/parameters")
         self.assertEqual(calls[1][2]["ssh_host_key_verification"], "AutoAccept")
+
+
+    def test_revoke_prints_four_dimension_verification_commands(self):
+        import io
+        from contextlib import redirect_stdout
+        from opsairlock.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_home = os.environ.get("OPSAIRLOCK_HOME")
+            os.environ["OPSAIRLOCK_HOME"] = tmp
+            try:
+                self.assertEqual(cli_main(["install", "--skip-connect", "--dry-run"]), 0)
+                self.assertEqual(cli_main(["grant", "agent", "--name", "r1", "--ttl", "1h", "--dry-run"]), 0)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["revoke", "--all", "--dry-run"])
+                self.assertEqual(rc, 0)
+                out = buf.getvalue()
+                self.assertIn("Verify Clean Teardown", out)
+                self.assertIn("Temp OS users", out)
+                self.assertIn("Residual processes", out)
+                self.assertIn("Temp sudoers rules", out)
+                self.assertIn("Listening ports", out)
+            finally:
+                if old_home is None:
+                    os.environ.pop("OPSAIRLOCK_HOME", None)
+                else:
+                    os.environ["OPSAIRLOCK_HOME"] = old_home
 
 if __name__ == "__main__":
     unittest.main()

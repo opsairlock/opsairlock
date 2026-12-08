@@ -464,9 +464,19 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
         print(f"Revoked access for '{uname}'. Temporary OS account locked; recordings preserved.")
 
     if not registry.has_active_agent_grants() and env:
-        write_runtime_files(env, enable_agent_ssh=False, home=home)
+        paths = write_runtime_files(env, enable_agent_ssh=False, home=home)
         _sync_warpgate_yaml(home, env, enable_agent_ssh=False)
-        print("No active Agent grants remain; restored to single-HTTPS-port mode.")
+        if not args.dry_run and paths["compose"].exists():
+            subprocess.run(["docker", "compose", "-f", str(paths["compose"]), "up", "-d"], check=False)
+        print("No active Agent grants remain; Agent SSH port closed.")
+
+    print("")
+    print("--- Verify Clean Teardown on Your VPS ---")
+    print("1. Temp OS users     : grep -E '^(human|agent)-ops-' /etc/passwd || echo 'OK: 0 temp users'")
+    print("2. Residual processes: ps -eo user,pid,cmd | grep -E '^(human|agent)-ops-' || echo 'OK: 0 processes'")
+    print("3. Temp sudoers rules: sudo ls /etc/sudoers.d/opsairlock-* 2>/dev/null || echo 'OK: 0 sudoers'")
+    print("4. Listening ports   : sudo ss -tlnp | grep -E ':(2222|3000|8080|8888)' || echo 'OK: no exposed ports'")
+    print("5. Active grants     : opsairlock status")
     return 0
 
 
