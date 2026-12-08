@@ -16,7 +16,7 @@ from typing import Any, Dict, IO, List, Optional
 from . import __version__
 from .approval import ApprovalClient
 from .audit_engine import classify_command
-from .config import mcp_audit_log_path
+from .config import mcp_audit_log_path, write_secret_file
 from .ttl import iso_utc, utc_now
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -71,11 +71,7 @@ class OpsAirlockMCPServer:
             except OSError:
                 pass
             key_file = keys_dir / f"{safe_user}.key"
-            key_file.write_bytes(raw_key)
-            try:
-                os.chmod(key_file, 0o600)
-            except OSError:
-                pass
+            write_secret_file(key_file, raw_key)
             return str(key_file)
         return None
 
@@ -121,8 +117,7 @@ class OpsAirlockMCPServer:
             "verdict": verdict,
             "rule_ids": rule_ids or [],
         }
-        with self.audit_log.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry) + "\n")
+        write_secret_file(self.audit_log, json.dumps(entry) + "\n", append=True)
 
     def execute_remote_command(self, command: str, timeout: int = 30) -> Dict[str, Any]:
         audit_id = secrets.token_hex(6)
@@ -133,6 +128,7 @@ class OpsAirlockMCPServer:
         critical_hits = [h for h in hits if h["severity"] == "CRITICAL"]
         rule_ids = [h["rule_id"] for h in hits]
         verdict = "ALLOWED"
+        approval_id = ""
 
         if critical_hits:
             decision = self.approval_client.request_approval(
@@ -156,6 +152,7 @@ class OpsAirlockMCPServer:
                     "stdout": "",
                     "stderr": decision.get("reason", "Blocked by OpsAirlock guardrail."),
                 }
+            approval_id = str(decision.get("request_id", "") or "")
 
         transport_used = "dry_run" if self.dry_run else "direct_ssh"
         if self.dry_run:
@@ -164,11 +161,10 @@ class OpsAirlockMCPServer:
             exit_code = 0
         elif self.approval_client.is_configured and self.transport != "ssh":
             transport_used = "router_https_443"
-            r_res = self.approval_client.execute_via_router(
-                actor=self.user,
-                command=command,
-                timeout=timeout,
-            )
+            exec_kwargs = {"actor": self.user, "command": command, "timeout": timeout}
+            if approval_id:
+                exec_kwargs["approval_id"] = approval_id
+            r_res = self.approval_client.execute_via_router(**exec_kwargs)
             stdout = str(r_res.get("stdout", ""))
             stderr = str(r_res.get("stderr", ""))
             exit_code = int(r_res.get("exit_code", 1))
@@ -296,7 +292,14 @@ class OpsAirlockMCPServer:
                         "id": req_id,
                         "error": {"code": -32602, "message": "Missing required argument 'command'."},
                     }
-                timeout = int(args.get("timeout", 30))
+                try:
+                    timeout = max(1, min(300, int(args.get("timeout", 30))))
+                except (TypeError, ValueError):
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Invalid 'timeout': must be an integer between 1 and 300."},
+                    }
                 exec_res = self.execute_remote_command(command, timeout=timeout)
                 return {
                     "jsonrpc": "2.0",

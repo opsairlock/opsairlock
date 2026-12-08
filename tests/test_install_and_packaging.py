@@ -14,14 +14,14 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.3.11"', pyproject)
+        self.assertIn('version = "0.4.0"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
         self.assertTrue((root / "install.sh").exists())
 
     def test_unified_install_command_generates_systemd_unit_and_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="opsairlock-test-") as tmp:
             old_home = os.environ.get("OPSAIRLOCK_HOME")
             os.environ["OPSAIRLOCK_HOME"] = tmp
             try:
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.3.11")
-        self.assertEqual(sj["packages"][0]["version"], "0.3.11")
+        self.assertEqual(sj["version"], "0.4.0")
+        self.assertEqual(sj["packages"][0]["version"], "0.4.0")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -120,7 +120,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
 
     def test_default_install_uses_zero_port_router_mode(self):
         from opsairlock.cli import main as cli_main
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="opsairlock-test-") as tmp:
             old_home = os.environ.get("OPSAIRLOCK_HOME")
             os.environ["OPSAIRLOCK_HOME"] = tmp
             try:
@@ -140,7 +140,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
 
     def test_explicit_config_file_enables_standalone_port(self):
         from opsairlock.cli import main as cli_main
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="opsairlock-test-") as tmp:
             old_home = os.environ.get("OPSAIRLOCK_HOME")
             os.environ["OPSAIRLOCK_HOME"] = tmp
             try:
@@ -165,7 +165,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         from opsairlock.cli import _cmd_connect, main as cli_main
         from opsairlock.config import load_env
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="opsairlock-test-") as tmp:
             old_home = os.environ.get("OPSAIRLOCK_HOME")
             os.environ["OPSAIRLOCK_HOME"] = tmp
             try:
@@ -219,7 +219,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         self.assertEqual(ac.router_token, "oar_tok_123")
         self.assertEqual(ac.server_label, "prod-server")
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="opsairlock-test-") as tmp:
             audit_path = Path(tmp) / "mcp-audit.jsonl"
             srv = OpsAirlockMCPServer(
                 host="s-demo.opsairlock.com",
@@ -364,7 +364,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         self.assertIn('"OPSAIRLOCK_TRANSPORT": "ssh"', card)
         self.assertIn('"OPSAIRLOCK_SSH_KEY_B64":', card)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="opsairlock-test-") as tmp:
             old_b64 = os.environ.get("OPSAIRLOCK_SSH_KEY_B64")
             old_tr = os.environ.get("OPSAIRLOCK_TRANSPORT")
             os.environ["OPSAIRLOCK_SSH_KEY_B64"] = fake_b64
@@ -400,7 +400,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         from contextlib import redirect_stdout
         from opsairlock.cli import main as cli_main
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="opsairlock-test-") as tmp:
             old_home = os.environ.get("OPSAIRLOCK_HOME")
             os.environ["OPSAIRLOCK_HOME"] = tmp
             try:
@@ -447,7 +447,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         from contextlib import redirect_stdout
         from opsairlock.cli import main as cli_main
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="opsairlock-test-") as tmp:
             old_home = os.environ.get("OPSAIRLOCK_HOME")
             os.environ["OPSAIRLOCK_HOME"] = tmp
             try:

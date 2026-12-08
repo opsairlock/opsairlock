@@ -98,6 +98,15 @@ class ApprovalClient:
     def is_configured(self) -> bool:
         return bool(self.router_url and self.router_token)
 
+    def _validate_router_url_scheme(self) -> None:
+        parsed = urllib.parse.urlparse(self.router_url)
+        host = (parsed.hostname or "").lower()
+        is_local = host in ("127.0.0.1", "localhost", "::1")
+        if parsed.scheme != "https" and not (parsed.scheme == "http" and is_local):
+            raise ValueError(
+                f"Refusing to connect to non-HTTPS remote router URL: {self.router_url!r}"
+            )
+
     def _request(
         self,
         method: str,
@@ -105,6 +114,7 @@ class ApprovalClient:
         payload: Optional[Dict[str, Any]] = None,
         with_auth: bool = True,
     ) -> Dict[str, Any]:
+        self._validate_router_url_scheme()
         url = f"{self.router_url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers: Dict[str, str] = {"Accept": "application/json", "User-Agent": f"OpsAirlock-CLI/{__version__}"}
@@ -273,12 +283,45 @@ class ApprovalClient:
             {"status": status, "headers": headers, "body_b64": body_b64},
         )
 
+    def verify_approval(self, approval_id: str, actor: str, command: str) -> bool:
+        """Verify with Approval Router that approval_id is APPROVED and bound to exact (actor, command)."""
+        if not self.is_configured or not approval_id:
+            return False
+        try:
+            state = self._request("GET", f"/api/v1/approvals/{approval_id}", with_auth=True)
+        except Exception:
+            return False
+        if str(state.get("status", "")).upper() != "APPROVED":
+            return False
+        if str(state.get("actor", "")) != actor:
+            return False
+        if str(state.get("command", "")) != command:
+            return False
+        return True
+
+    def mint_agent_token(self, actor: str, expires_at: str) -> Optional[str]:
+        """Mint a least-privilege agent-scoped token (oat_*) so AI agents never receive the admin router token."""
+        if not self.is_configured:
+            return None
+        try:
+            res = self._request(
+                "POST",
+                "/api/v1/agent-tokens",
+                payload={"actor": actor, "expires_at": expires_at},
+                with_auth=True,
+            )
+            tok = str(res.get("agent_token", "")).strip()
+            return tok or None
+        except Exception:
+            return None
+
     def execute_via_router(
         self,
         actor: str,
         command: str,
         timeout: int = 30,
         poll_interval: float = 0.5,
+        approval_id: str = "",
     ) -> Dict[str, Any]:
         """Dispatch a sandboxed MCP shell command over HTTPS 443 via Approval Router."""
         if not self.is_configured:
@@ -288,10 +331,13 @@ class ApprovalClient:
                 "stderr": "OpsAirlock Router is not configured.",
             }
         try:
+            body: Dict[str, Any] = {"actor": actor, "command": command, "timeout": int(timeout)}
+            if approval_id:
+                body["approval_id"] = approval_id
             created = self._request(
                 "POST",
                 "/api/v1/mcp/exec",
-                payload={"actor": actor, "command": command, "timeout": int(timeout)},
+                payload=body,
                 with_auth=True,
             )
         except Exception as exc:

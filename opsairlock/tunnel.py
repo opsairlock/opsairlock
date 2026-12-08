@@ -35,12 +35,18 @@ def open_reverse_tunnel(
     local_port: int = 8888,
     target_kind: str = "https",
     connect_timeout: float = 10.0,
+    use_tls: bool = True,
 ) -> Tuple[int, threading.Thread]:
-    """Perform TUNNEL_HELLO handshake and start background bidirectional byte relay.
+    """Perform TLS-protected TUNNEL_HELLO handshake and start background bidirectional byte relay.
 
     Returns (allocated_public_port, bridge_thread). Raises PermissionError on Free tier.
     """
-    ctrl = socket.create_connection((router_host, router_port), timeout=connect_timeout)
+    raw_ctrl = socket.create_connection((router_host, router_port), timeout=connect_timeout)
+    if use_tls:
+        from .approval import build_tls_context
+        ctrl = build_tls_context().wrap_socket(raw_ctrl, server_hostname=router_host)
+    else:
+        ctrl = raw_ctrl
     ctrl.settimeout(None)
     hello = f"TUNNEL_HELLO {token} {target_kind}\n".encode("utf-8")
     ctrl.sendall(hello)

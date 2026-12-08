@@ -11,6 +11,7 @@ import threading
 from typing import Dict, Optional, Tuple
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
 
 
 def compute_ws_accept(sec_websocket_key: str) -> str:
@@ -50,6 +51,8 @@ def read_ws_frame(sock: socket.socket) -> Optional[Tuple[int, bytes, bool]]:
             return None
         length = struct.unpack("!Q", ext)[0]
 
+    if length > MAX_WS_FRAME_BYTES:
+        raise ValueError(f"WebSocket frame exceeds limit ({length} > {MAX_WS_FRAME_BYTES})")
     mask_key = _recv_exact(sock, 4) if masked else None
     if masked and not mask_key:
         return None
@@ -144,10 +147,15 @@ def client_ws_handshake(
         f"Sec-WebSocket-Key: {ws_key}",
         "Sec-WebSocket-Version: 13",
     ]
+    if any(ch in path for ch in ("\r", "\n")) or any(ch in host_header for ch in ("\r", "\n")):
+        raise ValueError("CRLF injection blocked in WebSocket handshake.")
     if extra_headers:
         for k, v in extra_headers.items():
-            if k.lower() not in ("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version", "content-length"):
-                lines.append(f"{k}: {v}")
+            ks, vs = str(k), str(v)
+            if any(ch in ks or ch in vs for ch in ("\r", "\n")):
+                continue
+            if ks.lower() not in ("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version", "content-length"):
+                lines.append(f"{ks}: {vs}")
     req_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
     sock.sendall(req_bytes)
 

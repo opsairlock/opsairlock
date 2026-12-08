@@ -86,3 +86,8 @@ We document what OpsAirlock sees — and does not see — in each mode:
 Licensed under the Apache-2.0 License. Powered by the unmodified upstream [Warpgate](https://github.com/warp-tech/warpgate) (Apache-2.0) bastion engine. See [`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE).
 
 <!-- mcp-name: io.github.opsairlock/opsairlock-mcp -->
+
+## Trust Boundary & Known Limitations
+
+- **OS Sandbox Is the Primary Isolation Boundary**: OpsAirlock's regex-based `CRITICAL` command classifier (`audit_engine.py`) is a defense-in-depth HITL guardrail and audit alert, not an unbypassable sandbox on its own (encoded/obfuscated shell payloads can evade static regexes). The real security boundary is the unprivileged OS sandbox account (`readonly` / `workspace` / `deploy` with root-owned `docker-compose.yml` and `visudo`-verified sudoers), scoped agent tokens (`oat_*`), and TTL auto-revocation.
+- **SSH Host Key Verification (TOFU)**: Direct SSH mode uses `StrictHostKeyChecking=accept-new` with an isolated `~/.opsairlock/known_hosts` file, and Warpgate's loopback SSH target uses `AutoAccept` (Trust On First Use). For high-assurance environments, pre-pin host keys or use Zero-Port Router Mode over TLS.

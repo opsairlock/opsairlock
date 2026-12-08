@@ -31,6 +31,7 @@ from .audit_engine import (
     render_terminal,
 )
 from .config import (
+    validate_uninstall_home,
     DEFAULT_AGENT_SSH_PORT,
     DEFAULT_TARGET_NAME,
     build_base_url,
@@ -164,7 +165,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
 def _cmd_uninstall(args: argparse.Namespace) -> int:
     """Cleanly stop daemon & bastion container and remove local OpsAirlock state."""
     import shutil
-    home = get_home()
+    home = validate_uninstall_home(get_home())
     if not args.dry_run:
         subprocess.run(["systemctl", "--user", "disable", "--now", "opsairlock-daemon.service"], check=False)
         user_unit = Path.home() / ".config" / "systemd" / "user" / "opsairlock-daemon.service"
@@ -407,6 +408,16 @@ def _cmd_grant(args: argparse.Namespace) -> int:
             note=args.note or "",
         )
     else:
+        agent_router_token = env.get("OPSAIRLOCK_ROUTER_TOKEN", "")
+        if not args.dry_run and env.get("OPSAIRLOCK_ROUTER_URL") and agent_router_token:
+            mint_client = ApprovalClient(
+                router_url=env.get("OPSAIRLOCK_ROUTER_URL", ""),
+                router_token=agent_router_token,
+                server_label=target,
+            )
+            scoped_tok = mint_client.mint_agent_token(actor=username, expires_at=record["expires_at"])
+            if scoped_tok:
+                agent_router_token = scoped_tok
         card = render_agent_handover(
             host=env.get("EXTERNAL_HOST", "localhost"),
             ssh_port=int(env.get("AGENT_SSH_PORT", DEFAULT_AGENT_SSH_PORT)),
@@ -417,7 +428,7 @@ def _cmd_grant(args: argparse.Namespace) -> int:
             profile=profile,
             workdir=sandbox_plan["workdir"],
             router_url=env.get("OPSAIRLOCK_ROUTER_URL", ""),
-            router_token=env.get("OPSAIRLOCK_ROUTER_TOKEN", ""),
+            router_token=agent_router_token,
             note=args.note or "",
             direct_transport=is_direct_mode,
             ssh_key_b64=ephemeral_priv_b64,

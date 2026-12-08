@@ -74,7 +74,7 @@ class TestDaemonAndTunnelClient(unittest.TestCase):
 
         threading.Thread(target=reject_once, daemon=True).start()
         with self.assertRaises(PermissionError) as ctx:
-            open_reverse_tunnel("127.0.0.1", port, "oar_free_token", local_port=8888)
+            open_reverse_tunnel("127.0.0.1", port, "oar_free_token", local_port=8888, use_tls=False)
         self.assertIn("TUNNEL_REQUIRES_PRO", str(ctx.exception))
 
 

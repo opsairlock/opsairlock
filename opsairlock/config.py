@@ -72,14 +72,56 @@ def generate_password(length: int = 20) -> str:
     return "".join(secrets.choice(ALPHANUMERIC) for _ in range(length))
 
 
-def save_env(values: Dict[str, str], home: Optional[Path] = None) -> Path:
-    """Write .env.airlock with strict 0600 permissions."""
-    path = env_file_path(home)
+def write_secret_file(path: Path, content: str | bytes, append: bool = False) -> Path:
+    """Atomically create/write sensitive file with 0600 permissions (eliminates 0644 creation race)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [f"{k}={v}" for k, v in sorted(values.items())]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.chmod(path, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    raw = content.encode("utf-8") if isinstance(content, str) else content
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.write(fd, raw)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
     return path
+
+
+def validate_uninstall_home(home: Path) -> Path:
+    """Prevent catastrophic rm -rf if OPSAIRLOCK_HOME is misconfigured to /, $HOME, or a system dir."""
+    resolved = home.resolve()
+    forbidden = {
+        Path("/"),
+        Path("/etc"),
+        Path("/root"),
+        Path("/usr"),
+        Path("/bin"),
+        Path("/sbin"),
+        Path("/var"),
+        Path("/boot"),
+        Path("/proc"),
+        Path("/sys"),
+        Path("/home"),
+        Path("/tmp"),
+        Path("/opt"),
+        Path.home().resolve(),
+    }
+    if resolved in forbidden or len(resolved.parts) <= 1:
+        raise ValueError(f"Refusing to uninstall unsafe OPSAIRLOCK_HOME path: {resolved}")
+    if "opsairlock" not in resolved.name.lower() and not (resolved / ".env.airlock").exists():
+        raise ValueError(
+            f"Refusing to delete {resolved}: directory name does not contain 'opsairlock' and has no .env.airlock."
+        )
+    return resolved
+
+
+def save_env(values: Dict[str, str], home: Optional[Path] = None) -> Path:
+    """Write .env.airlock with atomic 0600 permissions."""
+    path = env_file_path(home)
+    lines = [f"{k}={v}" for k, v in sorted(values.items())]
+    return write_secret_file(path, "\n".join(lines) + "\n")
 
 
 def load_env(home: Optional[Path] = None) -> Dict[str, str]:

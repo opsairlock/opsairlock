@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .config import grants_file_path
+from .config import grants_file_path, write_secret_file
 
 TTL_PATTERN = re.compile(r"^(\d+)([mhd])$")
 MIN_TTL_SECONDS = 5 * 60          # 5m
@@ -64,9 +64,7 @@ class GrantRegistry:
         return data if isinstance(data, list) else []
 
     def _save(self, records: List[Dict[str, Any]]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
-        os.chmod(self.path, 0o600)
+        write_secret_file(self.path, json.dumps(records, indent=2) + "\n")
 
     def add_grant(
         self,

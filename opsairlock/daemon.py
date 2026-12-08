@@ -20,6 +20,7 @@ from typing import Callable, Dict, List, Optional
 
 from . import __version__
 from .approval import ApprovalClient, build_tls_context
+from .audit_engine import classify_command
 from .sandbox import sanitize_os_username
 from .ttl import GrantRegistry, parse_iso_utc, utc_now
 
@@ -53,6 +54,7 @@ def execute_mcp_command(
     args: List[str],
     registry: Optional[GrantRegistry] = None,
     command_runner: Optional[Callable[[str, str, int], Dict[str, object]]] = None,
+    approval_client: Optional[ApprovalClient] = None,
 ) -> Dict[str, str]:
     """Execute a router-dispatched MCP command strictly inside an active, non-expired sandboxed agent user."""
     if len(args) < 3:
@@ -87,6 +89,25 @@ def execute_mcp_command(
         }
         return {"status": "FAILED", "result_text": json.dumps(payload)}
 
+    # Server-side HITL enforcement: never trust the MCP client alone for CRITICAL commands.
+    approval_id = str(args[3]).strip() if len(args) >= 4 else ""
+    hits = classify_command(command)
+    critical_hits = [h for h in hits if h["severity"] == "CRITICAL"]
+    if critical_hits:
+        verified = bool(
+            approval_id
+            and approval_client is not None
+            and approval_client.verify_approval(approval_id, actor=actor, command=command)
+        )
+        if not verified:
+            rules = ", ".join(h["rule_id"] for h in critical_hits)
+            payload = {
+                "exit_code": 126,
+                "stdout": "",
+                "stderr": f"Blocked by OpsAirlock daemon HITL guardrail ({rules}): verified approval_id required.",
+            }
+            return {"status": "FAILED", "result_text": json.dumps(payload)}
+
     os_user = sanitize_os_username(actor)
     if command_runner is not None:
         res = command_runner(os_user, command, timeout)
@@ -117,9 +138,33 @@ def execute_mcp_command(
         return {"status": "FAILED", "result_text": json.dumps(payload)}
 
 
+def _build_safe_local_url(local_base_url: str, path: str) -> str:
+    """Strictly anchor proxy path to local_base_url; blocks @host, //host, absolute URLs, and CRLF."""
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        raise ValueError(f"Blocked unsafe proxy path: {path!r}")
+    if any(ch in path for ch in ("\r", "\n", "\\")):
+        raise ValueError(f"Blocked control/backslash char in proxy path: {path!r}")
+    base_parsed = urllib.parse.urlparse(local_base_url)
+    target_url = f"{local_base_url.rstrip('/')}{path}"
+    target_parsed = urllib.parse.urlparse(target_url)
+    if (
+        target_parsed.scheme != base_parsed.scheme
+        or target_parsed.hostname != base_parsed.hostname
+        or target_parsed.port != base_parsed.port
+        or target_parsed.username is not None
+        or target_parsed.password is not None
+    ):
+        raise ValueError(f"Blocked SSRF attempt via proxy path: {path!r}")
+    return target_url
+
+
 def _bridge_ws_stream(client: ApprovalClient, local_base_url: str, item: Dict[str, object]) -> None:
     stream_id = str(item["stream_id"])
     ws_path = str(item.get("path", "/"))
+    try:
+        _build_safe_local_url(local_base_url, ws_path)
+    except ValueError:
+        return
     ws_headers = dict(item.get("headers") or {})  # type: ignore[arg-type]
 
     local_parsed = urllib.parse.urlparse(local_base_url)
@@ -213,7 +258,12 @@ def _proxy_one_request(client: ApprovalClient, local_base_url: str, external_hos
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
-    req = urllib.request.Request(f"{local_base_url.rstrip('/')}{path}", data=body, headers=headers, method=method)
+    try:
+        safe_url = _build_safe_local_url(local_base_url, path)
+    except ValueError as exc:
+        client.post_proxy_response(req_id, 400, {"Content-Type": "text/plain"}, base64.b64encode(str(exc).encode("utf-8")).decode("ascii"))
+        return True
+    req = urllib.request.Request(safe_url, data=body, headers=headers, method=method)
     try:
         with opener.open(req, timeout=12) as resp:
             raw = resp.read()
@@ -256,7 +306,7 @@ def run_daemon_loop(
             action = str(cmd.get("action", ""))
             args = list(cmd.get("args") or [])
             if action.strip().lower() == "mcp_exec":
-                res = execute_mcp_command(args)
+                res = execute_mcp_command(args, approval_client=client)
             else:
                 res = execute_remote_action(action, args, cli_runner=cli_runner)
             client.post_command_result(cmd_id, res["status"], res["result_text"])

@@ -8,6 +8,7 @@ from typing import Dict, List, Optional
 
 VALID_PROFILES = ("readonly", "workspace", "deploy")
 SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,48}$")
+SAFE_WORKDIR_RE = re.compile(r"^/[a-zA-Z0-9._/-]{1,200}$")
 
 
 def sanitize_os_username(username: str) -> str:
@@ -17,12 +18,20 @@ def sanitize_os_username(username: str) -> str:
 
 
 def validate_workdir(workdir: str) -> str:
-    """Validate that --workdir is an absolute, non-root directory path."""
-    p = Path(workdir)
-    if not p.is_absolute():
-        raise ValueError(f"--workdir must be an absolute path, got: {workdir!r}")
-    forbidden = {"/", "/etc", "/root", "/usr", "/bin", "/sbin", "/var", "/boot", "/proc", "/sys"}
-    norm = str(p.resolve()) if p.exists() else str(p)
+    """Strictly validate --workdir against sudoers injection, traversal, and critical system paths."""
+    import os
+    raw = str(workdir or "")
+    if not SAFE_WORKDIR_RE.match(raw):
+        raise ValueError(
+            f"--workdir contains disallowed characters (only [a-zA-Z0-9._/-] permitted, no spaces/commas/#): {raw!r}"
+        )
+    p = Path(raw)
+    if not p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"--workdir must be a normalized absolute path without '..': {raw!r}")
+    forbidden = {"/", "/etc", "/root", "/usr", "/bin", "/sbin", "/var", "/boot", "/proc", "/sys", "/dev", "/lib", "/lib64"}
+    norm = str(p.resolve()) if p.exists() else os.path.normpath(raw)
+    if not SAFE_WORKDIR_RE.match(norm):
+        raise ValueError(f"Resolved --workdir contains disallowed characters: {norm!r}")
     if norm in forbidden:
         raise ValueError(f"Refusing to grant sandbox access to critical system path: {norm}")
     return norm
@@ -37,12 +46,13 @@ def render_sudoers_whitelist(
 
     Hard security invariant: NEVER grants NOPASSWD: ALL and NEVER adds user to docker group.
     """
-    compose_file = f"{workdir.rstrip('/')}/docker-compose.yml"
+    safe_workdir = validate_workdir(workdir)
+    compose_file = f"{safe_workdir.rstrip('/')}/docker-compose.yml"
     allowed_cmds = [
         f"/usr/bin/docker compose -f {compose_file} up -d",
         f"/usr/bin/docker compose -f {compose_file} restart",
         f"/usr/bin/docker compose -f {compose_file} ps",
-        f"/usr/bin/docker compose -f {compose_file} logs *",
+        f"/usr/bin/docker compose -f {compose_file} logs --tail=200",
     ]
     if service_unit:
         if not SAFE_NAME_RE.match(service_unit):
@@ -78,7 +88,7 @@ def build_sandbox_plan(
         # Non-root user with zero sudo and optional read-only journal/log group
         commands.append(["sudo", "useradd", "-m", "-s", "/bin/bash", os_user])
         commands.append(["sudo", "usermod", "-aG", "adm", os_user])
-    elif profile in ("workspace", "deploy"):
+    elif profile == "workspace":
         if not workdir:
             raise ValueError(f"Profile '{profile}' requires --workdir <absolute_path>.")
         resolved_workdir = validate_workdir(workdir)
@@ -86,14 +96,28 @@ def build_sandbox_plan(
         commands.append(["sudo", "mkdir", "-p", resolved_workdir])
         commands.append(["sudo", "chown", "-R", f"{os_user}:{os_user}", resolved_workdir])
         commands.append(["sudo", "chmod", "750", resolved_workdir])
-
-        if profile == "deploy":
-            sudoers_path = f"/etc/sudoers.d/opsairlock-{os_user}"
-            sudoers_content = render_sudoers_whitelist(
-                os_user=os_user,
-                workdir=resolved_workdir,
-                service_unit=service_unit,
-            )
+    elif profile == "deploy":
+        if not workdir:
+            raise ValueError(f"Profile '{profile}' requires --workdir <absolute_path>.")
+        resolved_workdir = validate_workdir(workdir)
+        # Security invariant: root MUST own resolved_workdir & docker-compose.yml so the
+        # sandboxed user can NEVER rewrite/replace docker-compose.yml and escalate via sudo docker compose.
+        writable_sub = f"{resolved_workdir.rstrip('/')}/workspace"
+        compose_path = f"{resolved_workdir.rstrip('/')}/docker-compose.yml"
+        commands.append(["sudo", "useradd", "-m", "-s", "/bin/bash", os_user])
+        commands.append(["sudo", "mkdir", "-p", resolved_workdir, writable_sub])
+        commands.append(["sudo", "chown", "root:root", resolved_workdir])
+        commands.append(["sudo", "chmod", "755", resolved_workdir])
+        commands.append(["sudo", "chown", "root:root", compose_path])
+        commands.append(["sudo", "chmod", "644", compose_path])
+        commands.append(["sudo", "chown", "-R", f"{os_user}:{os_user}", writable_sub])
+        commands.append(["sudo", "chmod", "750", writable_sub])
+        sudoers_path = f"/etc/sudoers.d/opsairlock-{os_user}"
+        sudoers_content = render_sudoers_whitelist(
+            os_user=os_user,
+            workdir=resolved_workdir,
+            service_unit=service_unit,
+        )
 
     return {
         "profile": profile,
@@ -118,18 +142,30 @@ def apply_sandbox_plan(
     executed: List[List[str]] = []
 
     for cmd in plan["commands"]:  # type: ignore[index]
-        run(cmd)
+        res = run(cmd)
         executed.append(cmd)
+        if cmd[:2] == ["sudo", "useradd"] and res is not None and getattr(res, "returncode", 0) not in (0, 9):
+            raise RuntimeError(f"useradd failed with exit code {res.returncode} for {plan.get('os_user')}")
 
     sudoers_path = plan.get("sudoers_path")
     sudoers_content = plan.get("sudoers_content")
     if sudoers_path and sudoers_content:
-        write_cmd = ["sudo", "tee", str(sudoers_path)]
+        stage_path = f"/tmp/opsairlock-sudoers-{sanitize_os_username(str(plan['os_user']))}.tmp"
+        write_cmd = ["sudo", "tee", stage_path]
         run(write_cmd, input_text=str(sudoers_content))
         executed.append(write_cmd)
-        chmod_cmd = ["sudo", "chmod", "0440", str(sudoers_path)]
+        check_cmd = ["sudo", "visudo", "-cf", stage_path]
+        chk_res = run(check_cmd)
+        executed.append(check_cmd)
+        if chk_res is not None and getattr(chk_res, "returncode", 0) != 0:
+            run(["sudo", "rm", "-f", stage_path])
+            raise RuntimeError(f"visudo syntax validation failed for {sudoers_path}")
+        chmod_cmd = ["sudo", "chmod", "0440", stage_path]
         run(chmod_cmd)
         executed.append(chmod_cmd)
+        mv_cmd = ["sudo", "mv", stage_path, str(sudoers_path)]
+        run(mv_cmd)
+        executed.append(mv_cmd)
 
     os_user = str(plan["os_user"])
     if bastion_pubkey and bastion_pubkey.strip().startswith("ssh-"):
