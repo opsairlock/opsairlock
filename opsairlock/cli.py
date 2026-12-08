@@ -49,7 +49,7 @@ from .config import (
 )
 from .config import render_systemd_daemon_unit, save_env
 from .doctor import render_doctor, run_doctor
-from .sandbox import VALID_PROFILES, apply_sandbox_plan, build_sandbox_plan, sanitize_os_username, teardown_sandbox_user
+from .sandbox import VALID_PROFILES, apply_sandbox_plan, build_sandbox_plan, list_os_sandbox_users, sanitize_os_username, teardown_sandbox_user
 from .handover import render_agent_handover, render_human_handover
 from .ttl import GrantRegistry, parse_ttl, schedule_auto_revoke
 from .warpgate_api import WarpgateClient
@@ -443,7 +443,12 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
         print("Specify a username, --expired, or --all.", file=sys.stderr)
         return 1
 
-    if not targets:
+    orphans: List[str] = []
+    if args.all and not args.dry_run:
+        active_set = {sanitize_os_username(u) for u in targets}
+        orphans = [u for u in list_os_sandbox_users() if u not in active_set]
+
+    if not targets and not orphans:
         print("No matching active grants to revoke.")
         return 0
 
@@ -462,6 +467,12 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
             teardown_sandbox_user(sanitize_os_username(uname))
         registry.mark_revoked(uname)
         print(f"Revoked access for '{uname}'. Temporary OS account deleted; recordings preserved.")
+
+    for orphan_user in orphans:
+        if client is not None:
+            client.delete_user_by_name(orphan_user)
+        teardown_sandbox_user(orphan_user)
+        print(f"Cleaned orphaned temporary OS account '{orphan_user}'.")
 
     if not registry.has_active_agent_grants() and env:
         paths = write_runtime_files(env, enable_agent_ssh=False, home=home)

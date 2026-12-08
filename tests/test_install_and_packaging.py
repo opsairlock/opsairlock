@@ -14,7 +14,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.3.9"', pyproject)
+        self.assertIn('version = "0.3.10"', pyproject)
         self.assertIn('dependencies = []', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.3.9")
-        self.assertEqual(sj["packages"][0]["version"], "0.3.9")
+        self.assertEqual(sj["version"], "0.3.10")
+        self.assertEqual(sj["packages"][0]["version"], "0.3.10")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -463,9 +463,13 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
                 self.assertIn("Residual processes", out)
                 self.assertIn("Temp sudoers rules", out)
                 self.assertIn("Listening ports", out)
-                from opsairlock.sandbox import teardown_sandbox_user
+                from opsairlock.sandbox import list_os_sandbox_users, teardown_sandbox_user
                 cmds = teardown_sandbox_user("human-ops-test", runner=lambda c: None)
-                self.assertIn(["sudo", "userdel", "-r", "human-ops-test"], cmds)
+                self.assertIn(["sudo", "pkill", "-9", "-u", "human-ops-test"], cmds)
+                self.assertIn(["sudo", "userdel", "-r", "-f", "human-ops-test"], cmds)
+                fake_passwd = Path(tmp) / "passwd"
+                fake_passwd.write_text("root:x:0:0::/root:/bin/bash\nagent-ops-ca6f:x:1002:1002::/home/agent-ops-ca6f:/bin/bash\n", encoding="utf-8")
+                self.assertEqual(list_os_sandbox_users(str(fake_passwd)), ["agent-ops-ca6f"])
             finally:
                 if old_home is None:
                     os.environ.pop("OPSAIRLOCK_HOME", None)

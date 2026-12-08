@@ -150,16 +150,30 @@ def apply_sandbox_plan(
     return executed
 
 
+def list_os_sandbox_users(passwd_path: str = "/etc/passwd") -> List[str]:
+    """Return all existing temporary OpsAirlock OS accounts matching ^(human|agent)-ops-."""
+    found: List[str] = []
+    try:
+        with open(passwd_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                uname = line.split(":", 1)[0].strip()
+                if uname.startswith("human-ops-") or uname.startswith("agent-ops-"):
+                    found.append(uname)
+    except OSError:
+        pass
+    return found
+
+
 def teardown_sandbox_user(os_user: str, runner=None) -> List[List[str]]:
-    """Lock temporary OS user, stop lingering processes, and remove narrow sudoers file."""
+    """Lock temporary OS user, SIGKILL lingering processes, remove sudoers, and force-delete account + home."""
     import subprocess
     run = runner or (lambda cmd: subprocess.run(cmd, text=True, check=False))
     safe_user = sanitize_os_username(os_user)
     cmds = [
         ["sudo", "usermod", "-L", safe_user],
-        ["sudo", "pkill", "-u", safe_user],
+        ["sudo", "pkill", "-9", "-u", safe_user],
         ["sudo", "rm", "-f", f"/etc/sudoers.d/opsairlock-{safe_user}"],
-        ["sudo", "userdel", "-r", safe_user],
+        ["sudo", "userdel", "-r", "-f", safe_user],
     ]
     for cmd in cmds:
         run(cmd)
