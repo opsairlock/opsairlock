@@ -1,93 +1,211 @@
-# OpsAirlock
-
-**Run one command on your VPS (`opsairlock install`), close SSH forever, and manage AI Agents & contractors from Slack — OS sandboxing, 1-tap approvals, TTL auto-revoke, and local session replay.**
-
-> **100% Glass-Box Trust**: Pure Python 3 standard library (`dependencies = []`), zero hidden telemetry, and 100% unmodified official Apache-2.0 bastion engine ([Warpgate](https://github.com/warp-tech/warpgate) `0.30.0`). All session recordings and audit logs remain strictly local on your VPS.
-
-## Quick Start (Default: Zero-Port Router Mode)
-
-By default, OpsAirlock opens **zero inbound ports** on your VPS and requires **zero firewall or domain setup**. The bastion binds strictly to `127.0.0.1:8888` and connects outbound over HTTPS to the OpsAirlock Approval Router:
-
-```bash
-# Recommended (PEP-668 safe on Ubuntu 24.04 / Debian 12+)
-pipx install opsairlock && opsairlock install
-
-# Alternative: zero-dependency shell installer from a cloned repo
-./install.sh && opsairlock install
-```
-
-In 60 seconds, `opsairlock install` initializes the loopback-only bastion, pairs your **Slack** workspace via 1-click link, and enables `opsairlock-daemon.service`. **Manage everything from Slack:**
-
-- `/airlock grant human --profile deploy --workdir /srv/app --ttl 3h` → Ready-to-share browser Web SSH pass.
-- `/airlock grant agent --profile readonly --ttl 2h` → Ready-to-paste `uvx --from opsairlock opsairlock-mcp` snippet for Claude Code / Cursor.
-- High-risk commands pause and pop **`[Approve] / [Deny]`** directly in Slack (or fail closed offline).
-- `/airlock audit` & `/airlock revoke` → 3-second Red/Yellow/Green risk summary + local replay link + instant kill switch.
-
-## Choose Your Access Mode (Router Default vs. Self-Hosted Own Port)
-
-By default, OpsAirlock uses **Zero-Port Router Mode** (includes **3 free grants/month**, up to **3 hours per session**). If you prefer not to route Web SSH through `router.opsairlock.com` or want to expose your own domain/port directly, explicitly opt in via CLI flags or `~/.opsairlock/.env.airlock`:
-
-| Mode (`PROXY_MODE`) | VPS Inbound Ports | Best For | What You Need to Configure |
-| :--- | :--- | :--- | :--- |
-| **`router`** *(Default)* | **None** (`127.0.0.1:8888` only) | Fast setup, strict firewalls, Free tier (3 grants/mo) or Pro | Nothing — just run `opsairlock install` |
-| **`caddy`** *(Opt-in)* | **TCP 443** (your own Caddy) | Privacy-first teams with their own domain & TLS | Point DNS + add generated `Caddyfile.airlock` to Caddy + open TCP 443 |
-| **`standalone`** *(Opt-in)* | **Custom TCP port** (e.g. `8080`) | Direct IP access without Caddy or a domain | Open your chosen TCP port in your VPS firewall / security group |
-
-### Path 1 — Zero-Port Router Mode (Default, Free 3 Grants/Month)
-
-1. Run `opsairlock install` (no flags required).
-2. Click the pairing link in your terminal to connect Slack.
-3. Done — zero inbound ports are opened on your VPS. Free tier includes **3 grants/month (max 3h per session)**; upgrade to Pro (`$19/mo` unlimited) or Credit Packs (`$9 / 10 grants`) anytime at [opsairlock.com](https://opsairlock.com).
-
-### Path 2 — Self-Hosted Own Domain with Caddy (`PROXY_MODE=caddy`)
-
-Use this if you want contractor Web SSH traffic to terminate directly on your own VPS domain over HTTPS port 443:
-
-1. Point a DNS `A` record (e.g. `bastion.yourdomain.com`) to your VPS public IP and allow inbound **TCP 443** on your firewall.
-2. Run with explicit CLI flags:
-   ```bash
-   opsairlock install --proxy caddy --host bastion.yourdomain.com
-   ```
-   *(Or pre-configure `~/.opsairlock/.env.airlock` with `PROXY_MODE=caddy` and `EXTERNAL_HOST=bastion.yourdomain.com`, then run `opsairlock install`.)*
-3. Copy the generated `~/.opsairlock/Caddyfile.airlock` block into `/etc/caddy/Caddyfile` and reload Caddy (`sudo systemctl reload caddy`).
-
-### Path 3 — Self-Hosted Direct Port (`PROXY_MODE=standalone`)
-
-Use this if you want direct access on your own VPS port without Caddy:
-
-1. Allow your chosen TCP port (e.g. `8080` or `8899`) in your VPS firewall / cloud security group.
-2. Run with explicit CLI flags:
-   ```bash
-   opsairlock install --proxy standalone --port 8080 --host <YOUR_VPS_IP_OR_DOMAIN>
-   ```
-   *(Or pre-configure `~/.opsairlock/.env.airlock` with `PROXY_MODE=standalone`, `EXTERNAL_PORT=8080`, and `EXTERNAL_HOST=<YOUR_VPS_IP_OR_DOMAIN>`, then run `opsairlock install`.)*
-
-## Security & Trust Boundary
-
-We document what OpsAirlock sees — and does not see — in each mode:
-
-- **Zero-Port Router Mode (`PROXY_MODE=router`, Default)**:
-  - Your VPS opens **zero inbound ports**. All traffic runs outbound over TLS 1.3 (HTTPS 443).
-  - The hosted Approval Router transiently relays Slack approval cards and MCP command/output payloads in memory/short-lived queue. It **never** stores your SSH private keys, never holds `root` access, and all OS sandboxes, session recordings, and audit logs remain strictly on your VPS.
-- **Self-Hosted Direct Port Mode (`PROXY_MODE=standalone` / `caddy`)**:
-  - Control plane (grant/revoke/audit & high-risk Slack approval popups) can stay in Slack, while **100% of Web SSH and MCP `direct_ssh` command/output traffic goes directly to your VPS** with end-to-end SSH encryption and auto-provisioned single-use Ed25519 keys — the Router never sees your commands or output.
-
-## How OpsAirlock Compares
-
-| Solution | Best For | Why Teams Pick OpsAirlock Instead |
-| :--- | :--- | :--- |
-| **[Teleport](https://goteleport.com/use-cases/agentic-ai/) / [Hoop.dev](https://github.com/hoophq/hoop)** | Enterprise platform teams | Heavy multi-component clusters; OpsAirlock deploys on a single VPS in 60 seconds |
-| **[ssh-mcp](https://github.com/tufantunc/ssh-mcp) / MCP plugins** | Local MCP clients only | No server-side OS sandbox, no contractor browser Web SSH, no session replay |
-| **Raw SSH / Root Keys** | Solo hobby servers | Standing root keys, no sandbox isolation, no kill switch, no audit trail |
-| **OpsAirlock** | **1–50 person SMBs, AI agencies, indie founders** | **Zero-Port Default • Slack Control Plane • 3 OS Sandbox Profiles • TTL Kill Switch** |
-
-## Attribution & License
-
-Licensed under the Apache-2.0 License. Powered by the unmodified upstream [Warpgate](https://github.com/warp-tech/warpgate) (Apache-2.0) bastion engine. See [`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE).
-
 <!-- mcp-name: io.github.opsairlock/opsairlock-mcp -->
 
-## Trust Boundary & Known Limitations
+# OpsAirlock
 
-- **OS Sandbox Is the Primary Isolation Boundary**: OpsAirlock's regex-based `CRITICAL` command classifier (`audit_engine.py`) is a defense-in-depth HITL guardrail and audit alert, not an unbypassable sandbox on its own (encoded/obfuscated shell payloads can evade static regexes). The real security boundary is the unprivileged OS sandbox account (`readonly` / `workspace` / `deploy` with root-owned `docker-compose.yml` and `visudo`-verified sudoers), scoped agent tokens (`oat_*`), and TTL auto-revocation.
-- **SSH Host Key Verification (TOFU)**: Direct SSH mode uses `StrictHostKeyChecking=accept-new` with an isolated `~/.opsairlock/known_hosts` file, and Warpgate's loopback SSH target uses `AutoAccept` (Trust On First Use). For high-assurance environments, pre-pin host keys or use Zero-Port Router Mode over TLS.
+**Grant temporary, OS-sandboxed SSH and AI Agent (MCP) access to Linux servers — managed from Slack with zero permanent SSH key sharing and full local session replay.**
+
+- Website & Live Guide: [https://opsairlock.com](https://opsairlock.com) · [User Guide](https://opsairlock.com/docs.html)
+- Zero third-party Python dependencies (`dependencies = []`, Python 3.9+)
+- Opens **zero public inbound ports** by default (outbound HTTPS control channel + local loopback Warpgate bastion)
+- Local-first: root SSH keys never leave your server, and all session recordings & audit logs remain on your host
+
+---
+
+## 1. Installation Options
+
+**Prerequisites:** Linux server (Ubuntu 20.04+ / Debian 11+ recommended), Python 3.9+, Docker, and a Slack workspace.
+
+### Option A: Install via `pip` (Simplest)
+```bash
+pip install opsairlock
+opsairlock install
+```
+
+### Option B: Install via `pipx` (Recommended on Ubuntu 24.04 / Debian 12)
+Avoids PEP 668 `externally-managed-environment` errors:
+```bash
+pipx install opsairlock
+opsairlock install
+```
+
+### Option C: One-Line Installer Script
+```bash
+curl -fsSL https://opsairlock.com/install.sh | bash
+```
+
+### Option D: Install from Source
+```bash
+git clone https://github.com/opsairlock/opsairlock
+cd opsairlock && ./install.sh
+```
+
+---
+
+## 2. First-Time Setup & Slack Pairing
+
+Running `opsairlock install` completes setup in under 60 seconds:
+1. Starts an unmodified local Warpgate bastion container bound strictly to `127.0.0.1:8888`.
+2. Installs and starts the background `opsairlock-daemon` systemd service (outbound HTTPS only).
+3. Prints a short-lived Slack pairing URL — click to authorize the OpsAirlock Slack app in your workspace.
+4. Type `/airlock` in Slack to open the interactive button control panel (`Grant Human`, `Grant AI Agent`, `Audit Report`, `Doctor`, `Revoke All`).
+
+To re-pair later without reinstalling, run `opsairlock connect`. To check health at any time, run `opsairlock status`.
+
+---
+
+## 3. Human Web SSH & Three OS Sandboxes
+
+From Slack (`/airlock` → **Grant Human**) or CLI, OpsAirlock creates a disposable Linux account (`human-ops-<name>`) and issues a 15-minute signed pass link with browser Web SSH:
+
+| Sandbox Profile | Best For | OS & Privilege Boundaries |
+| --- | --- | --- |
+| `readonly` | Log inspection, diagnostics | Unprivileged Linux user. No `sudo`, no `docker` group. |
+| `workspace` | Editing code inside a single folder | Unprivileged Linux user scoped to `--workdir`. No `sudo`, no `docker` group. Hidden admin home directories and `/opt/opsairlock` are blocked. |
+| `deploy` | Restarting a specific Docker Compose stack or systemd service | Never added to `docker` group. Narrow `NOPASSWD: NOEXEC:` sudoers rule on a root-owned `docker-compose.yml` (`systemctl --no-pager status` for `--service`). Blocks risky compose mounts (`privileged`, `docker.sock`, `pid: host`, `cap_add`, symlinks) by default. |
+
+### Local CLI Examples
+```bash
+# 2-hour read-only pass
+opsairlock grant human --profile readonly --ttl 2h --name alex
+
+# 4-hour workspace pass scoped to /opt/myapp
+opsairlock grant human --profile workspace --workdir /opt/myapp --ttl 4h --name dev1
+
+# 1-hour deploy pass scoped to a Compose project (and optional systemd service)
+opsairlock grant human --profile deploy --workdir /opt/myapp --service myapp.service --ttl 1h --name release
+```
+
+> **Remote Deploy Guardrail:** By default, remote Slack commands cannot issue `--profile deploy` or `--service` grants. To opt in on a specific host, set `OPSAIRLOCK_ALLOW_REMOTE_DEPLOY=1` (and optionally `OPSAIRLOCK_ALLOWED_WORKDIRS=/opt/myapp`) in `~/.opsairlock/.env.airlock`.
+
+---
+
+## 4. AI Agent Access (MCP) & Human-in-the-Loop Guardrail
+
+OpsAirlock includes an MCP server (`opsairlock-mcp`) so AI coding agents (Claude Code, Cursor, Codex) run inside an isolated `agent-ops-*` sandbox without holding root SSH keys.
+
+1. Run `/airlock` → **Grant AI Agent** in Slack (or `opsairlock grant agent --profile readonly --ttl 2h --name claude`).
+2. Copy the generated MCP JSON block into your IDE's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "opsairlock": {
+      "command": "uvx",
+      "args": ["--from", "opsairlock", "opsairlock-mcp"],
+      "env": {
+        "OPSAIRLOCK_ROUTER_URL": "https://router.opsairlock.com",
+        "OPSAIRLOCK_ROUTER_TOKEN": "oat_your_temporary_agent_token",
+        "OPSAIRLOCK_HOST": "s-yourserver.opsairlock.com",
+        "OPSAIRLOCK_USER": "agent-ops-claude",
+        "OPSAIRLOCK_TARGET": "prod-server-agent-ops-claude"
+      }
+    }
+  }
+}
+```
+
+*(Without `uvx`, install locally via `pip install opsairlock` and set `"command": "opsairlock-mcp"` with `"args": []`.)*
+
+> **Security Boundary & Threat Model:** The primary isolation boundary is the ephemeral Linux OS sandbox (`readonly`, `workspace`, `deploy`) plus automatic TTL teardown. Regex-based Human-in-the-Loop (HITL) Slack approval is a secondary safety guardrail that pauses destructive commands and fails closed if denied or timed out.
+
+---
+
+## 5. Pause, Revoke & Resume Access
+
+### Option A: Pause All Active Grants (Keep Slack Pairing & Recordings)
+Click **Revoke All** in Slack (`/airlock`) or run:
+```bash
+opsairlock revoke --all
+```
+Immediately locks and deletes all temporary `human-ops-*` and `agent-ops-*` accounts, sends `SIGKILL` to lingering processes, deletes temporary sudoers rules and home directories, and invalidates active AI agent tokens. To resume later, run `/airlock` in Slack and issue a fresh pass.
+
+### Option B: Revoke a Single User
+```bash
+opsairlock revoke human-ops-alex
+```
+`opsairlock revoke` strictly accepts only temporary OpsAirlock sandbox accounts (`human-ops-*` / `agent-ops-*`) recorded in the local grant registry. System accounts (`ubuntu`, `root`, `postgres`, etc.) are always refused.
+
+### Option C: Full Control-Plane Pause (Stop Daemon)
+```bash
+# Pause background daemon completely
+systemctl --user stop opsairlock-daemon
+
+# Resume when ready
+systemctl --user start opsairlock-daemon
+```
+
+### 4-Command Teardown Verification
+```bash
+id human-ops-alex              # Confirm Linux account is deleted
+ps -u human-ops-alex           # Confirm zero lingering processes
+sudo ls -la /etc/sudoers.d/    # Confirm temporary sudoers rule is gone
+ls -la /home/                  # Confirm temporary home directory is removed
+```
+
+---
+
+## 6. Audit Reports & Security Doctor
+
+```bash
+# Unified local audit summary (human Web SSH + AI Agent MCP)
+opsairlock audit --since 24h
+
+# Export Markdown audit report
+opsairlock audit --since 7d --format md --export audit-report.md
+
+# Read-only host security posture check
+opsairlock doctor
+
+# Daemon health, pairing status, and active TTL grants
+opsairlock status
+```
+
+---
+
+## 7. CLI Quick Reference
+
+| Command | Description |
+| --- | --- |
+| `opsairlock install` | All-in-one setup: local Warpgate container, daemon service, and Slack pairing |
+| `opsairlock connect` | Re-pair an installed server with Slack |
+| `opsairlock grant human ...` | Issue a temporary Web SSH pass (`--profile`, `--workdir`, `--service`, `--ttl`, `--name`) |
+| `opsairlock grant agent ...` | Issue a temporary AI Agent MCP pass with HITL Slack approval |
+| `opsairlock revoke <user>` | Revoke a single sandbox user (or `--all` / `--expired`) |
+| `opsairlock audit` | Inspect local human & AI agent activity (`--since`, `--user`, `--format`, `--export`) |
+| `opsairlock doctor` | Read-only host security hygiene check |
+| `opsairlock status` | Show daemon status, Slack pairing, and active TTL grants |
+| `opsairlock uninstall` | Revoke grants, stop daemon/container, clean legacy bastion keys, and remove local state |
+
+---
+
+## 8. Upgrade, Uninstall & Troubleshooting
+
+### Upgrade
+```bash
+# pip
+pip install -U opsairlock && systemctl --user restart opsairlock-daemon
+
+# pipx
+pipx upgrade opsairlock && systemctl --user restart opsairlock-daemon
+
+# installer script
+curl -fsSL https://opsairlock.com/install.sh | bash
+```
+
+### Uninstall
+```bash
+opsairlock uninstall
+```
+
+### FAQ
+- **`externally-managed-environment` on Ubuntu 24.04 / Debian 12:** Use `pipx install opsairlock` instead of system `pip`.
+- **Server appears offline in Slack:** Inspect logs with `journalctl --user -u opsairlock-daemon -n 50` and restart with `systemctl --user restart opsairlock-daemon`.
+- **Server rebooted during an active grant:** Expired grants are automatically swept every 5 minutes via a local periodic schedule.
+- **Where are recordings stored?** Locally under `~/.opsairlock` (or `OPSAIRLOCK_HOME`). Recordings are never uploaded to the cloud.
+- **Support:** [hello@opsairlock.com](mailto:hello@opsairlock.com) · [Full Online Docs](https://opsairlock.com/docs.html)
+
+---
+
+## License
+
+OpsAirlock client is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)** — free to inspect, audit, and self-host; network-facing derivatives must disclose source under AGPL-3.0.

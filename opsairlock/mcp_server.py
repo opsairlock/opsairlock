@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import json
 import re
@@ -72,10 +73,22 @@ class OpsAirlockMCPServer:
                 pass
             key_file = keys_dir / f"{safe_user}.key"
             write_secret_file(key_file, raw_key)
+            def _cleanup_key(kp: Path = key_file) -> None:
+                try:
+                    if kp.exists():
+                        kp.unlink()
+                except OSError:
+                    pass
+            atexit.register(_cleanup_key)
+            self._ephemeral_key_file = key_file
             return str(key_file)
         return None
 
     def _build_direct_ssh_cmd(self, command: str) -> List[str]:
+        for field_name, val in (("user", self.user), ("target", self.target), ("host", self.host)):
+            s = str(val or "")
+            if not s or s.startswith("-") or any(c.isspace() or ord(c) < 32 for c in s):
+                raise ValueError(f"Unsafe SSH {field_name} value (option injection blocked): {s!r}")
         cmd = [
             "ssh",
             "-p",

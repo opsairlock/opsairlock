@@ -50,7 +50,7 @@ from .config import (
 )
 from .config import render_systemd_daemon_unit, save_env
 from .doctor import render_doctor, run_doctor
-from .sandbox import VALID_PROFILES, apply_sandbox_plan, build_sandbox_plan, list_os_sandbox_users, sanitize_os_username, teardown_sandbox_user
+from .sandbox import TEMP_SANDBOX_USER_RE, VALID_PROFILES, apply_sandbox_plan, audit_deploy_compose_risks, build_sandbox_plan, list_os_sandbox_users, sanitize_os_username, teardown_sandbox_user
 from .handover import render_agent_handover, render_human_handover
 from .ttl import GrantRegistry, parse_ttl, schedule_auto_revoke
 from .warpgate_api import WarpgateClient
@@ -176,8 +176,18 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
         if compose.exists():
             subprocess.run(["docker", "compose", "-f", str(compose), "down"], check=False)
         wg_data = home / "warpgate-data"
-        if wg_data.exists():
+        if wg_data.exists() and not wg_data.is_symlink():
             subprocess.run(["sudo", "rm", "-rf", str(wg_data)], check=False)
+        # Clean up any legacy opsairlock-bastion key lines from host admin ~/.ssh/authorized_keys
+        auth_keys = Path.home() / ".ssh" / "authorized_keys"
+        if auth_keys.is_file() and not auth_keys.is_symlink():
+            try:
+                orig_lines = auth_keys.read_text(encoding="utf-8", errors="ignore").splitlines()
+                kept = [ln for ln in orig_lines if "opsairlock-bastion" not in ln]
+                if len(kept) != len(orig_lines):
+                    auth_keys.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+            except OSError:
+                pass
         if home.exists():
             shutil.rmtree(home, ignore_errors=True)
     print(f"OpsAirlock uninstalled and cleaned ({home}).")
@@ -267,17 +277,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
         )
         _wait_until_ready(local_api_base_url(env))
 
-        # Extract bastion ssh-ed25519 key and idempotently append to ~/.ssh/authorized_keys
-        key_proc = subprocess.run(
-            ["docker", "exec", "opsairlock-core", "warpgate", "--config", "/data/warpgate.yaml", "client-keys"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        for line in key_proc.stdout.splitlines():
-            if line.startswith("ssh-ed25519 "):
-                install_authorized_key(line)
-                break
+        # Security invariant (v0.4.9): NEVER inject bastion pubkey into the host admin's
+        # ~/.ssh/authorized_keys. Temporary sandbox users receive their own scoped authorized_keys
+        # exclusively at grant time and are torn down on revoke/TTL expiry.
 
     print(f"=== {PRODUCT_NAME} v{__version__} Initialized ===")
     if proxy_mode == "router":
@@ -287,7 +289,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     print(f"Target Host   : {target_name} -> {ssh_user}@{target_host}:22")
     print(f"Admin Console : {base_url}/@warpgate/admin")
     print(f"Admin User    : admin")
-    print(f"Admin Password: {env['WARPGATE_ADMIN_PASSWORD']}")
+    print(f"Admin Password: ******** (saved in {home / '.env.airlock'}, mode 0600)")
     print(f"Config Dir    : {home}")
     if "caddy" in paths:
         print(f"Caddy Snippet : {paths['caddy']}")
@@ -322,19 +324,71 @@ def _cmd_grant(args: argparse.Namespace) -> int:
     ttl_str = args.ttl or ("4h" if mode == "human" else "2h")
     delta = parse_ttl(ttl_str)
     target = args.target or env.get("TARGET_NAME", DEFAULT_TARGET_NAME)
-    suffix = args.name or secrets.token_hex(2)
+    name_clean = ""
+    if args.name:
+        import re as _re
+        name_clean = str(args.name).strip().lower()
+        if not _re.match(r"^[a-z0-9_-]{1,20}$", name_clean):
+            print(f"Invalid --name {args.name!r}: only [a-z0-9_-] (1-20 chars) allowed.", file=sys.stderr)
+            return 1
+    suffix = name_clean or secrets.token_hex(2)
     username = f"{mode}-ops-{suffix}"
+    target_os_user = sanitize_os_username(username)
+    for active_rec in GrantRegistry().list_active():
+        if sanitize_os_username(str(active_rec.get("username", ""))) == target_os_user:
+            print(f"Active grant username collision for '{target_os_user}'. Choose a different --name.", file=sys.stderr)
+            return 1
     password = generate_password(18)
+    from datetime import timedelta
+    from .ttl import utc_now as _grant_utc_now
+    os_expire_date = (_grant_utc_now() + delta + timedelta(days=1)).strftime("%Y-%m-%d")
     sandbox_plan = build_sandbox_plan(
         profile=profile,
         username=username,
         workdir=args.workdir,
         service_unit=args.service,
+        expire_date=os_expire_date,
     )
     scoped_target = f"{target}-{sandbox_plan['os_user']}"
     is_direct_mode = env.get("PROXY_MODE", "router") != "router"
     ephemeral_priv_b64 = ""
     ephemeral_pub = ""
+    if profile == "deploy" and sandbox_plan.get("workdir"):
+        compose_risks = audit_deploy_compose_risks(Path(str(sandbox_plan["workdir"])) / "docker-compose.yml")
+        if compose_risks:
+            for w in compose_risks:
+                print(f"[SECURITY WARNING] {w}", file=sys.stderr)
+            if not args.dry_run and os.environ.get("OPSAIRLOCK_ALLOW_RISKY_DEPLOY", "0") != "1":
+                print(
+                    "Refusing deploy grant (fail-closed): resolve docker-compose.yml privilege/build risks or set OPSAIRLOCK_ALLOW_RISKY_DEPLOY=1 to override.",
+                    file=sys.stderr,
+                )
+                return 1
+
+    # Pre-mint scoped agent token BEFORE creating any local OS/Warpgate account (eliminates orphan accounts on Router error)
+    from .ttl import iso_utc, utc_now
+    precomputed_expires_at = iso_utc(utc_now() + delta)
+    agent_router_token = ""
+    if mode == "agent":
+        admin_router_token = env.get("OPSAIRLOCK_ROUTER_TOKEN", "")
+        if env.get("OPSAIRLOCK_ROUTER_URL") and admin_router_token:
+            if args.dry_run:
+                agent_router_token = "oat_dry_run_scoped_token"
+            else:
+                mint_client = ApprovalClient(
+                    router_url=env.get("OPSAIRLOCK_ROUTER_URL", ""),
+                    router_token=admin_router_token,
+                    server_label=target,
+                )
+                scoped_tok = mint_client.mint_agent_token(actor=username, expires_at=precomputed_expires_at)
+                if not scoped_tok:
+                    print(
+                        "Refusing to issue Agent Pass: failed to mint scoped agent token (fail-closed; no local user created).",
+                        file=sys.stderr,
+                    )
+                    return 1
+                agent_router_token = scoped_tok
+
     if mode == "agent" and is_direct_mode and not args.dry_run:
         ephemeral_priv_b64, ephemeral_pub = _generate_ephemeral_ed25519_keypair(f"opsairlock-{username}")
 
@@ -393,6 +447,7 @@ def _cmd_grant(args: argparse.Namespace) -> int:
     sched = schedule_auto_revoke(
         username=username,
         ttl_seconds=int(delta.total_seconds()),
+        cli_bin=_resolve_opsairlock_bin(),
         dry_run=args.dry_run,
     )
 
@@ -408,16 +463,6 @@ def _cmd_grant(args: argparse.Namespace) -> int:
             note=args.note or "",
         )
     else:
-        agent_router_token = env.get("OPSAIRLOCK_ROUTER_TOKEN", "")
-        if not args.dry_run and env.get("OPSAIRLOCK_ROUTER_URL") and agent_router_token:
-            mint_client = ApprovalClient(
-                router_url=env.get("OPSAIRLOCK_ROUTER_URL", ""),
-                router_token=agent_router_token,
-                server_label=target,
-            )
-            scoped_tok = mint_client.mint_agent_token(actor=username, expires_at=record["expires_at"])
-            if scoped_tok:
-                agent_router_token = scoped_tok
         card = render_agent_handover(
             host=env.get("EXTERNAL_HOST", "localhost"),
             ssh_port=int(env.get("AGENT_SSH_PORT", DEFAULT_AGENT_SSH_PORT)),
@@ -449,7 +494,21 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
     elif args.expired:
         targets = [r["username"] for r in registry.list_expired()]
     elif args.username:
-        targets = [args.username]
+        req_user = str(args.username).strip()
+        if not TEMP_SANDBOX_USER_RE.fullmatch(req_user):
+            print(
+                f"Refusing to revoke {req_user!r}: only temporary OpsAirlock sandbox users (human-ops-* / agent-ops-*) can be revoked.",
+                file=sys.stderr,
+            )
+            return 1
+        known_users = {str(r.get("username", "")) for r in registry.list_all()}
+        if not args.dry_run and req_user not in known_users:
+            print(
+                f"Refusing to revoke unknown user {req_user!r}: not found in local OpsAirlock grant registry.",
+                file=sys.stderr,
+            )
+            return 1
+        targets = [req_user]
     else:
         print("Specify a username, --expired, or --all.", file=sys.stderr)
         return 1
@@ -460,7 +519,18 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
         orphans = [u for u in list_os_sandbox_users() if u not in active_set]
 
     if not targets and not orphans:
-        print("No matching active grants to revoke.")
+        revoked_remote = 0
+        if args.all and not args.dry_run and env and env.get("OPSAIRLOCK_ROUTER_URL") and env.get("OPSAIRLOCK_ROUTER_TOKEN"):
+            rc_tmp = ApprovalClient(
+                router_url=env.get("OPSAIRLOCK_ROUTER_URL", ""),
+                router_token=env.get("OPSAIRLOCK_ROUTER_TOKEN", ""),
+                server_label=env.get("TARGET_NAME", DEFAULT_TARGET_NAME),
+            )
+            revoked_remote = rc_tmp.revoke_agent_tokens(revoke_all=True)
+        if revoked_remote > 0:
+            print(f"Revoked {revoked_remote} orphaned Router agent token(s); no local active grants remained.")
+        else:
+            print("No matching active grants to revoke.")
         return 0
 
     client: Optional[WarpgateClient] = None
@@ -472,12 +542,34 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
             verify_ssl=False,
         )
 
+    router_client: Optional[ApprovalClient] = None
+    if not args.dry_run and env and env.get("OPSAIRLOCK_ROUTER_URL") and env.get("OPSAIRLOCK_ROUTER_TOKEN"):
+        router_client = ApprovalClient(
+            router_url=env.get("OPSAIRLOCK_ROUTER_URL", ""),
+            router_token=env.get("OPSAIRLOCK_ROUTER_TOKEN", ""),
+            server_label=env.get("TARGET_NAME", DEFAULT_TARGET_NAME),
+        )
+
+    base_target_name = env.get("TARGET_NAME", DEFAULT_TARGET_NAME) if env else DEFAULT_TARGET_NAME
     for uname in targets:
         if client is not None:
             client.delete_user_by_name(uname)
+            try:
+                client.delete_role_by_name(f"opsairlock-{base_target_name}-{sanitize_os_username(uname)}")
+            except Exception:
+                pass
+            try:
+                client.delete_target_by_name(f"{base_target_name}-{sanitize_os_username(uname)}")
+            except Exception:
+                pass
             teardown_sandbox_user(sanitize_os_username(uname))
+        if router_client is not None and not args.all:
+            router_client.revoke_agent_tokens(actor=uname)
         registry.mark_revoked(uname)
         print(f"Revoked access for '{uname}'. Temporary OS account deleted; recordings preserved.")
+
+    if router_client is not None and args.all:
+        router_client.revoke_agent_tokens(revoke_all=True)
 
     for orphan_user in orphans:
         if client is not None:
@@ -619,11 +711,13 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     paired = client.start_pairing(channel_type=args.channel, on_pair_url=_show_link)
     env["OPSAIRLOCK_ROUTER_URL"] = router_url
     env["OPSAIRLOCK_ROUTER_TOKEN"] = str(paired["token"])
-    if paired.get("subdomain") and (
+    import re as _re_sub
+    raw_sub = str(paired.get("subdomain") or "").strip()
+    if raw_sub and _re_sub.fullmatch(r"[a-z0-9][a-z0-9-]{1,30}[a-z0-9]", raw_sub) and (
         env.get("PROXY_MODE") == "router"
         or env.get("EXTERNAL_HOST", "").endswith(".sslip.io")
     ):
-        env["EXTERNAL_HOST"] = f"{paired['subdomain']}.opsairlock.com"
+        env["EXTERNAL_HOST"] = f"{raw_sub}.opsairlock.com"
         env["EXTERNAL_PORT"] = "443"
         _sync_warpgate_yaml(home, env, enable_agent_ssh=False)
         compose = home / "docker-compose.yml"
@@ -705,11 +799,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="opsairlock",
         description="OpsAirlock — Zero-Trust Access Airlock, Sandbox & Approval Control Plane",
+        allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    p_inst = sub.add_parser("install", help="All-in-one VPS setup: deploy airlock, connect Slack/Telegram, and enable daemon")
+    p_inst = sub.add_parser("install", help="All-in-one VPS setup: deploy airlock, connect Slack, and enable daemon")
     p_inst.add_argument("--host", help="Public domain or IP")
     p_inst.add_argument("--port", type=int, help="External HTTPS port")
     p_inst.add_argument("--proxy", choices=["router", "caddy", "standalone"], help="Reverse proxy mode")
@@ -717,10 +812,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--target-host", help="Host private IP reachable from Docker container")
     p_inst.add_argument("--ssh-user", help="Fallback host SSH username")
     p_inst.add_argument("--agent-ssh-port", type=int, default=DEFAULT_AGENT_SSH_PORT)
-    p_inst.add_argument("--channel", choices=["slack", "telegram"], default="slack", help="Primary management chat channel")
+    p_inst.add_argument("--channel", choices=["slack"], default="slack", help="Management chat channel (Slack-only)")
     p_inst.add_argument("--router-url", default=DEFAULT_ROUTER_URL, help="Approval Router URL")
     p_inst.add_argument("--token", help="Optional pre-issued router bearer token")
-    p_inst.add_argument("--skip-connect", action="store_true", help="Skip Slack/Telegram pairing during install")
+    p_inst.add_argument("--skip-connect", action="store_true", help="Skip Slack pairing during install")
     p_inst.add_argument("--non-interactive", action="store_true")
     p_inst.add_argument("--dry-run", action="store_true")
     p_inst.set_defaults(func=_cmd_install)
@@ -741,7 +836,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--dry-run", action="store_true")
     p_init.set_defaults(func=_cmd_init)
 
-    p_grant = sub.add_parser("grant", help="Issue a time-boxed Human or AI Agent access pass")
+    p_grant = sub.add_parser("grant", help="Issue a time-boxed Human or AI Agent access pass", allow_abbrev=False)
     p_grant.add_argument("mode", choices=["human", "agent"])
     p_grant.add_argument("--profile", choices=list(VALID_PROFILES), help="OS sandbox profile (default: readonly for agent)")
     p_grant.add_argument("--workdir", help="Isolated workspace directory for workspace/deploy profiles")
@@ -753,29 +848,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_grant.add_argument("--dry-run", action="store_true")
     p_grant.set_defaults(func=_cmd_grant)
 
-    p_revoke = sub.add_parser("revoke", help="Immediately revoke access (Kill Switch)")
+    p_revoke = sub.add_parser("revoke", help="Immediately revoke access (Kill Switch)", allow_abbrev=False)
     p_revoke.add_argument("username", nargs="?", help="Specific username to revoke")
     p_revoke.add_argument("--all", action="store_true", help="Revoke all active grants")
     p_revoke.add_argument("--expired", action="store_true", help="Revoke all expired grants")
     p_revoke.add_argument("--dry-run", action="store_true")
     p_revoke.set_defaults(func=_cmd_revoke)
 
-    p_audit = sub.add_parser("audit", help="Run unified risk audit & export AI Audit Digest")
+    p_audit = sub.add_parser("audit", help="Run unified risk audit & export AI Audit Digest", allow_abbrev=False)
     p_audit.add_argument("--since", default="24h")
     p_audit.add_argument("--user", help="Filter by username")
     p_audit.add_argument("--format", choices=["terminal", "md", "json"], default="terminal")
     p_audit.add_argument("--export", help="Export Markdown/JSON audit digest to file")
     p_audit.add_argument("--input-file", help="Offline JSON fixture for deterministic auditing")
-    p_audit.add_argument("--notify", action="store_true", help="Push sanitized audit digest to Slack/Telegram via Approval Router")
+    p_audit.add_argument("--notify", action="store_true", help="Push sanitized audit digest to Slack via Approval Router")
     p_audit.add_argument("--dry-run", action="store_true")
     p_audit.set_defaults(func=_cmd_audit)
 
     p_doc = sub.add_parser("doctor", help="Run local read-only VPS security posture check")
     p_doc.set_defaults(func=_cmd_doctor)
 
-    p_conn = sub.add_parser("connect", help="Pair this VPS with OpsAirlock Approval Router (Slack/Telegram HITL)")
+    p_conn = sub.add_parser("connect", help="Pair this VPS with OpsAirlock Approval Router (Slack HITL)", allow_abbrev=False)
     p_conn.add_argument("--router-url", default=DEFAULT_ROUTER_URL, help="Approval Router URL")
-    p_conn.add_argument("--channel", choices=["telegram", "slack"], default="telegram", help="Approval chat channel")
+    p_conn.add_argument("--channel", choices=["slack"], default="slack", help="Approval chat channel (Slack-only)")
     p_conn.add_argument("--token", help="Optional pre-issued router bearer token (skips interactive pairing)")
     p_conn.add_argument("--poll-interval", type=float, default=2.0)
     p_conn.add_argument("--timeout", type=float, default=300.0)

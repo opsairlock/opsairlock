@@ -34,10 +34,11 @@ class WarpgateClient:
         if opener is not None:
             self._opener = opener
         else:
-            ctx = ssl.create_default_context()
             if not verify_ssl:
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
+                from .config import build_local_warpgate_tls_context
+                ctx = build_local_warpgate_tls_context()
+            else:
+                ctx = ssl.create_default_context()
             self._cookies = http.cookiejar.CookieJar()
             self._opener = urllib.request.build_opener(
                 urllib.request.HTTPCookieProcessor(self._cookies),
@@ -203,6 +204,26 @@ class WarpgateClient:
         for user in users:
             if user.get("username") == username:
                 self._request("DELETE", f"/@warpgate/admin/api/users/{user['id']}")
+                return True
+        return False
+
+    def delete_role_by_name(self, name: str) -> bool:
+        """Best-effort delete a scoped Warpgate role by name."""
+        self.ensure_login()
+        roles = self._request("GET", "/@warpgate/admin/api/roles")
+        for role in roles:
+            if role.get("name") == name:
+                self._request("DELETE", f"/@warpgate/admin/api/roles/{role['id']}")
+                return True
+        return False
+
+    def delete_target_by_name(self, name: str) -> bool:
+        """Best-effort delete a scoped Warpgate target by name."""
+        self.ensure_login()
+        targets = self._request("GET", "/@warpgate/admin/api/targets")
+        for target in targets:
+            if target.get("name") == name:
+                self._request("DELETE", f"/@warpgate/admin/api/targets/{target['id']}")
                 return True
         return False
 

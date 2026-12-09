@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import os
 import socket
 import struct
@@ -102,8 +103,14 @@ def relay_ws_pair(
     sock_b: socket.socket,
     mask_to_a: bool = False,
     mask_to_b: bool = False,
+    idle_timeout: float = 1800.0,
 ) -> None:
     """Bidirectionally forward RFC 6455 frames between two upgraded WebSocket sockets."""
+    for _s in (sock_a, sock_b):
+        try:
+            _s.settimeout(idle_timeout)
+        except OSError:
+            pass
 
     def _pump(src: socket.socket, dst: socket.socket, mask_dst: bool) -> None:
         try:
@@ -115,7 +122,7 @@ def relay_ws_pair(
                 write_ws_frame(dst, opcode, payload, mask=mask_dst, fin=fin)
                 if opcode == 0x8:  # CLOSE
                     break
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             try:
@@ -160,8 +167,8 @@ def client_ws_handshake(
     sock.sendall(req_bytes)
 
     raw = bytearray()
-    while b"\r\n\r\n" not in raw and len(raw) < 16384:
-        chunk = sock.recv(1024)
+    while not raw.endswith(b"\r\n\r\n") and len(raw) < 16384:
+        chunk = sock.recv(1)
         if not chunk:
             break
         raw.extend(chunk)
@@ -173,4 +180,13 @@ def client_ws_handshake(
         if ":" in ln:
             k, v = ln.split(":", 1)
             headers[k.strip()] = v.strip()
+    if status_code == 101:
+        got_accept = ""
+        for hk, hv in headers.items():
+            if hk.lower() == "sec-websocket-accept":
+                got_accept = hv.strip()
+                break
+        expected_accept = compute_ws_accept(ws_key)
+        if not got_accept or not hmac.compare_digest(got_accept, expected_accept):
+            raise ValueError("Invalid Sec-WebSocket-Accept in WebSocket handshake.")
     return status_code, headers

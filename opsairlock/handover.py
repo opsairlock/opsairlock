@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Optional
 
-from . import PRODUCT_NAME, PRODUCT_URL
+from . import PRODUCT_NAME, PRODUCT_URL, __version__
 
 
 def render_human_handover(
@@ -71,7 +71,7 @@ def render_agent_handover(
         mcp_env["OPSAIRLOCK_SSH_KEY_B64"] = ssh_key_b64
 
     mcp_block = json.dumps(
-        {"mcpServers": {"opsairlock": {"command": "uvx", "args": ["--from", "opsairlock", "opsairlock-mcp"], "env": mcp_env}}},
+        {"mcpServers": {"opsairlock": {"command": "uvx", "args": ["--from", f"opsairlock=={__version__}", "opsairlock-mcp"], "env": mcp_env}}},
         indent=2,
     )
     is_router_mode = (not direct_transport) and bool(router_url and router_token) and host.startswith("s-") and host.endswith(".opsairlock.com")

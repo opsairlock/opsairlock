@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import io
 import json
+import os
+import posixpath
+import secrets
 import subprocess
 import socket
 import ssl
@@ -21,10 +25,48 @@ from typing import Callable, Dict, List, Optional
 from . import __version__
 from .approval import ApprovalClient, build_tls_context
 from .audit_engine import classify_command
+from .config import mcp_audit_log_path, write_secret_file
 from .sandbox import sanitize_os_username
-from .ttl import GrantRegistry, parse_iso_utc, utc_now
+from .ttl import GrantRegistry, iso_utc, parse_iso_utc, utc_now
 
 ALLOWED_REMOTE_ACTIONS = {"status", "doctor", "audit", "grant", "revoke"}
+_MAX_CONSUMED_APPROVAL_CACHE = 4096
+_CONSUMED_APPROVAL_IDS: "OrderedDict[str, float]" = OrderedDict()
+_CONSUMED_APPROVAL_LOCK = threading.Lock()
+_WS_BRIDGE_SEMAPHORE = threading.Semaphore(32)
+_MCP_EXEC_SEMAPHORE = threading.Semaphore(4)
+_HTTP_PROXY_SEMAPHORE = threading.Semaphore(8)
+
+
+def _append_daemon_mcp_audit(
+    actor: str,
+    command: str,
+    exit_code: int,
+    duration_ms: int,
+    verdict: str,
+    rule_ids: Optional[List[str]] = None,
+    target: str = "",
+) -> None:
+    """Persist VPS-side tamper-resistant JSONL audit record for every router-dispatched mcp_exec."""
+    try:
+        audit_id = secrets.token_hex(6)
+        entry = {
+            "timestamp": iso_utc(utc_now()),
+            "audit_id": audit_id,
+            "session_id": f"mcp-vps-{audit_id}",
+            "actor": actor,
+            "channel": "AGENT_MCP_ROUTER",
+            "host": "localhost",
+            "target": target or os.environ.get("OPSAIRLOCK_TARGET", "prod-server"),
+            "command": command,
+            "exit_code": exit_code,
+            "duration_ms": duration_ms,
+            "verdict": verdict,
+            "rule_ids": rule_ids or [],
+        }
+        write_secret_file(mcp_audit_log_path(), json.dumps(entry) + "\n", append=True)
+    except OSError:
+        pass
 
 
 def execute_remote_action(
@@ -36,6 +78,55 @@ def execute_remote_action(
     act = action.strip().lower()
     if act not in ALLOWED_REMOTE_ACTIONS:
         return {"status": "FAILED", "result_text": f"Rejected unsupported remote action: {act}"}
+    if act == "audit":
+        allowed_audit_flags = {"--since", "--user", "--format", "--notify", "--dry-run"}
+        for a in args:
+            a_s = str(a).strip()
+            if a_s.startswith("-"):
+                flag_name = a_s.split("=", 1)[0]
+                if flag_name not in allowed_audit_flags:
+                    return {"status": "FAILED", "result_text": f"Rejected unsafe remote audit flag: {a_s}"}
+    if act == "grant":
+        from .config import get_home, load_env
+        env_local = load_env(get_home())
+        allow_remote_deploy = (
+            os.environ.get("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY")
+            or env_local.get("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY")
+            or "0"
+        ).strip() == "1"
+        allowed_workdirs_raw = (
+            os.environ.get("OPSAIRLOCK_ALLOWED_WORKDIRS")
+            or env_local.get("OPSAIRLOCK_ALLOWED_WORKDIRS")
+            or ""
+        ).strip()
+        allowed_workdirs = [os.path.realpath(w.strip()).rstrip("/") for w in allowed_workdirs_raw.split(",") if w.strip()]
+        args_list = [str(a).strip() for a in args]
+        for idx_a, a_s in enumerate(args_list):
+            if not allow_remote_deploy:
+                if a_s == "--service" or a_s.startswith("--service="):
+                    return {"status": "FAILED", "result_text": "Rejected remote --service grant (set OPSAIRLOCK_ALLOW_REMOTE_DEPLOY=1 locally on host to allow)."}
+                if a_s == "--profile" and idx_a + 1 < len(args_list) and args_list[idx_a + 1].lower() == "deploy":
+                    return {"status": "FAILED", "result_text": "Rejected remote deploy profile grant (set OPSAIRLOCK_ALLOW_REMOTE_DEPLOY=1 locally on host to allow)."}
+                if a_s.lower() == "--profile=deploy":
+                    return {"status": "FAILED", "result_text": "Rejected remote deploy profile grant (set OPSAIRLOCK_ALLOW_REMOTE_DEPLOY=1 locally on host to allow)."}
+            require_wd_wl = (
+                os.environ.get("OPSAIRLOCK_REQUIRE_ALLOWED_WORKDIRS")
+                or env_local.get("OPSAIRLOCK_REQUIRE_ALLOWED_WORKDIRS")
+                or "0"
+            ).strip() == "1"
+            if require_wd_wl and not allowed_workdirs:
+                if a_s == "--workdir" or a_s.startswith("--workdir="):
+                    return {"status": "FAILED", "result_text": "Rejected remote --workdir grant: OPSAIRLOCK_REQUIRE_ALLOWED_WORKDIRS=1 requires OPSAIRLOCK_ALLOWED_WORKDIRS to be configured."}
+            if allowed_workdirs:
+                wd_val = ""
+                if a_s == "--workdir" and idx_a + 1 < len(args_list):
+                    wd_val = args_list[idx_a + 1]
+                elif a_s.startswith("--workdir="):
+                    wd_val = a_s.split("=", 1)[1]
+                if wd_val:
+                    wd_norm = os.path.realpath(wd_val).rstrip("/")
+                    if not any(wd_norm == pfx or wd_norm.startswith(pfx + "/") for pfx in allowed_workdirs):
+                        return {"status": "FAILED", "result_text": f"Rejected remote --workdir {wd_norm!r}: outside OPSAIRLOCK_ALLOWED_WORKDIRS."}
     buf = io.StringIO()
     try:
         with redirect_stdout(buf):
@@ -61,12 +152,16 @@ def execute_mcp_command(
         payload = {"exit_code": 2, "stdout": "", "stderr": "Malformed mcp_exec arguments."}
         return {"status": "FAILED", "result_text": json.dumps(payload)}
 
+    start = time.monotonic()
     actor = str(args[0]).strip()
     try:
         timeout = max(1, min(int(args[1]), 120))
     except ValueError:
         timeout = 30
     command = str(args[2])
+    hits = classify_command(command)
+    critical_hits = [h for h in hits if h["severity"] == "CRITICAL"]
+    rule_ids = [h["rule_id"] for h in hits]
 
     reg = registry or GrantRegistry()
     grants = reg.list_active()
@@ -82,6 +177,10 @@ def execute_mcp_command(
                 continue
 
     if not active_grant:
+        _append_daemon_mcp_audit(
+            actor, command, 126, int((time.monotonic() - start) * 1000),
+            verdict="DENIED_EXPIRED_GRANT", rule_ids=rule_ids,
+        )
         payload = {
             "exit_code": 126,
             "stdout": "",
@@ -89,17 +188,53 @@ def execute_mcp_command(
         }
         return {"status": "FAILED", "result_text": json.dumps(payload)}
 
+    grant_target = str(active_grant.get("target", ""))
     # Server-side HITL enforcement: never trust the MCP client alone for CRITICAL commands.
     approval_id = str(args[3]).strip() if len(args) >= 4 else ""
-    hits = classify_command(command)
-    critical_hits = [h for h in hits if h["severity"] == "CRITICAL"]
+    verdict = "ALLOWED"
+    approval_mode = os.environ.get("OPSAIRLOCK_MCP_APPROVAL_MODE", "risk").strip().lower()
+    allowed_prefixes_raw = os.environ.get("OPSAIRLOCK_MCP_ALLOWED_PREFIXES", "").strip()
+    if approval_mode == "all" and not critical_hits:
+        critical_hits = [{"rule_id": "POLICY_APPROVE_ALL", "severity": "CRITICAL"}]
+        rule_ids = list(rule_ids) + ["POLICY_APPROVE_ALL"]
+    elif allowed_prefixes_raw and not critical_hits:
+        prefixes = [px.strip() for px in allowed_prefixes_raw.split(",") if px.strip()]
+        cmd_strip = command.strip()
+        has_shell_meta = any(tok in cmd_strip for tok in (";", "&", "|", "`", "$(", "\n", "\r", ">", "<", "\x00"))
+        if prefixes and (has_shell_meta or not any(cmd_strip == px or cmd_strip.startswith(px + " ") for px in prefixes)):
+            critical_hits = [{"rule_id": "POLICY_OUTSIDE_WHITELIST", "severity": "CRITICAL"}]
+            rule_ids = list(rule_ids) + ["POLICY_OUTSIDE_WHITELIST"]
+    if not critical_hits and os.environ.get("OPSAIRLOCK_MCP_BLOCK_SECRET_ACCESS", "1") == "1":
+        if any(h.get("rule_id") == "SECRET_ACCESS" for h in hits):
+            critical_hits = [{"rule_id": "SECRET_ACCESS", "severity": "CRITICAL"}]
     if critical_hits:
-        verified = bool(
-            approval_id
-            and approval_client is not None
-            and approval_client.verify_approval(approval_id, actor=actor, command=command)
-        )
+        with _CONSUMED_APPROVAL_LOCK:
+            already_used = bool(approval_id and approval_id in _CONSUMED_APPROVAL_IDS)
+        if already_used:
+            _append_daemon_mcp_audit(
+                actor, command, 126, int((time.monotonic() - start) * 1000),
+                verdict="DENIED_REPLAY", rule_ids=rule_ids, target=grant_target,
+            )
+            payload = {
+                "exit_code": 126,
+                "stdout": "",
+                "stderr": f"Blocked by OpsAirlock daemon HITL guardrail: approval_id '{approval_id}' already consumed (replay blocked).",
+            }
+            return {"status": "FAILED", "result_text": json.dumps(payload)}
+        consume_fn = getattr(approval_client, "consume_approval", None)
+        if callable(consume_fn):
+            verified = bool(approval_id and consume_fn(approval_id, actor=actor, command=command))
+        else:
+            verified = bool(
+                approval_id
+                and approval_client is not None
+                and approval_client.verify_approval(approval_id, actor=actor, command=command)
+            )
         if not verified:
+            _append_daemon_mcp_audit(
+                actor, command, 126, int((time.monotonic() - start) * 1000),
+                verdict="DENIED_HITL", rule_ids=rule_ids, target=grant_target,
+            )
             rules = ", ".join(h["rule_id"] for h in critical_hits)
             payload = {
                 "exit_code": 126,
@@ -107,6 +242,11 @@ def execute_mcp_command(
                 "stderr": f"Blocked by OpsAirlock daemon HITL guardrail ({rules}): verified approval_id required.",
             }
             return {"status": "FAILED", "result_text": json.dumps(payload)}
+        verdict = "APPROVED"
+        with _CONSUMED_APPROVAL_LOCK:
+            _CONSUMED_APPROVAL_IDS[approval_id] = time.monotonic()
+            while len(_CONSUMED_APPROVAL_IDS) > _MAX_CONSUMED_APPROVAL_CACHE:
+                _CONSUMED_APPROVAL_IDS.popitem(last=False)
 
     os_user = sanitize_os_username(actor)
     if command_runner is not None:
@@ -114,15 +254,23 @@ def execute_mcp_command(
         rc = int(res.get("exit_code", 1))
         out = str(res.get("stdout", ""))[:16000]
         err = str(res.get("stderr", ""))[:8000]
+        _append_daemon_mcp_audit(
+            actor, command, rc, int((time.monotonic() - start) * 1000),
+            verdict=verdict, rule_ids=rule_ids, target=grant_target,
+        )
         payload = {"exit_code": rc, "stdout": out, "stderr": err}
         return {"status": "COMPLETED" if rc == 0 else "FAILED", "result_text": json.dumps(payload)}
 
     try:
         proc = subprocess.run(
-            ["sudo", "-n", "-u", os_user, "--", "bash", "-lc", command],
+            ["sudo", "-n", "-u", os_user, "--", "bash", "--noprofile", "--norc", "-c", command],
             capture_output=True,
             text=True,
             timeout=timeout,
+        )
+        _append_daemon_mcp_audit(
+            actor, command, proc.returncode, int((time.monotonic() - start) * 1000),
+            verdict=verdict, rule_ids=rule_ids, target=grant_target,
         )
         payload = {
             "exit_code": proc.returncode,
@@ -131,19 +279,40 @@ def execute_mcp_command(
         }
         return {"status": "COMPLETED" if proc.returncode == 0 else "FAILED", "result_text": json.dumps(payload)}
     except subprocess.TimeoutExpired:
+        _append_daemon_mcp_audit(
+            actor, command, 124, int((time.monotonic() - start) * 1000),
+            verdict=verdict, rule_ids=rule_ids, target=grant_target,
+        )
         payload = {"exit_code": 124, "stdout": "", "stderr": f"Command timed out after {timeout}s."}
         return {"status": "FAILED", "result_text": json.dumps(payload)}
     except Exception as exc:
+        _append_daemon_mcp_audit(
+            actor, command, 1, int((time.monotonic() - start) * 1000),
+            verdict=verdict, rule_ids=rule_ids, target=grant_target,
+        )
         payload = {"exit_code": 1, "stdout": "", "stderr": f"Sandbox execution failed: {exc}"}
         return {"status": "FAILED", "result_text": json.dumps(payload)}
 
 
-def _build_safe_local_url(local_base_url: str, path: str) -> str:
-    """Strictly anchor proxy path to local_base_url; blocks @host, //host, absolute URLs, and CRLF."""
+def _build_safe_local_url(local_base_url: str, path: str, allow_admin: bool = False) -> str:
+    """Strictly anchor proxy path to local_base_url; blocks @host, //host, CRLF, and /@warpgate/admin."""
     if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
         raise ValueError(f"Blocked unsafe proxy path: {path!r}")
     if any(ch in path for ch in ("\r", "\n", "\\")):
         raise ValueError(f"Blocked control/backslash char in proxy path: {path!r}")
+    if not allow_admin and os.environ.get("OPSAIRLOCK_ALLOW_PROXY_ADMIN", "0") != "1":
+        raw_p = urllib.parse.urlparse(path).path or "/"
+        if ";" in raw_p or "%25" in raw_p.lower():
+            raise ValueError("Blocked ambiguous proxy path (semicolon or double-encoding) for Warpgate Admin protection")
+        decoded = raw_p
+        for _ in range(3):
+            nxt = urllib.parse.unquote(decoded)
+            if nxt == decoded:
+                break
+            decoded = nxt
+        norm = posixpath.normpath(decoded).lower()
+        if norm == "/@warpgate/admin" or norm.startswith("/@warpgate/admin/") or "/@warpgate/admin" in decoded.lower():
+            raise ValueError("Blocked access to Warpgate Admin console via public subdomain proxy")
     base_parsed = urllib.parse.urlparse(local_base_url)
     target_url = f"{local_base_url.rstrip('/')}{path}"
     target_parsed = urllib.parse.urlparse(target_url)
@@ -159,13 +328,29 @@ def _build_safe_local_url(local_base_url: str, path: str) -> str:
 
 
 def _bridge_ws_stream(client: ApprovalClient, local_base_url: str, item: Dict[str, object]) -> None:
-    stream_id = str(item["stream_id"])
+    if not _WS_BRIDGE_SEMAPHORE.acquire(blocking=False):
+        return
+    try:
+        _bridge_ws_stream_inner(client, local_base_url, item)
+    finally:
+        _WS_BRIDGE_SEMAPHORE.release()
+
+
+def _bridge_ws_stream_inner(client: ApprovalClient, local_base_url: str, item: Dict[str, object]) -> None:
+    import re as _re
+    stream_id = str(item.get("stream_id", ""))
+    if not _re.fullmatch(r"ws_[a-f0-9]{8,32}", stream_id):
+        return
     ws_path = str(item.get("path", "/"))
     try:
         _build_safe_local_url(local_base_url, ws_path)
     except ValueError:
         return
-    ws_headers = dict(item.get("headers") or {})  # type: ignore[arg-type]
+    raw_headers = dict(item.get("headers") or {})  # type: ignore[arg-type]
+    ws_headers = {
+        k: v for k, v in raw_headers.items()
+        if str(k).lower() not in ("host", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-for")
+    }
 
     local_parsed = urllib.parse.urlparse(local_base_url)
     local_host = local_parsed.hostname or "127.0.0.1"
@@ -180,9 +365,8 @@ def _bridge_ws_stream(client: ApprovalClient, local_base_url: str, item: Dict[st
     try:
         raw_local = socket.create_connection((local_host, local_port), timeout=10)
         if local_parsed.scheme == "https":
-            lctx = ssl.create_default_context()
-            lctx.check_hostname = False
-            lctx.verify_mode = ssl.CERT_NONE
+            from .config import build_local_warpgate_tls_context
+            lctx = build_local_warpgate_tls_context()
             local_sock = lctx.wrap_socket(raw_local, server_hostname=local_host)
         else:
             local_sock = raw_local
@@ -209,9 +393,7 @@ def _bridge_ws_stream(client: ApprovalClient, local_base_url: str, item: Dict[st
         if r_code != 101:
             return
 
-        local_sock.settimeout(None)
-        router_sock.settimeout(None)
-        relay_ws_pair(router_sock, local_sock, mask_to_a=True, mask_to_b=True)
+        relay_ws_pair(router_sock, local_sock, mask_to_a=True, mask_to_b=True, idle_timeout=1800.0)
     except OSError:
         pass
     finally:
@@ -238,43 +420,63 @@ def _rewrite_headers(resp_headers: Dict[str, str], local_base_url: str, external
     return out
 
 
-def _proxy_one_request(client: ApprovalClient, local_base_url: str, external_host: str = "") -> bool:
+def _handle_http_proxy_item(client: ApprovalClient, local_base_url: str, external_host: str, item: Dict[str, object]) -> None:
+    try:
+        req_id = str(item["req_id"])
+        method = str(item.get("method", "GET"))
+        path = str(item.get("path", "/"))
+        raw_hdrs = dict(item.get("headers") or {})  # type: ignore[arg-type]
+        headers = {k: v for k, v in raw_hdrs.items() if str(k).lower() not in ("x-forwarded-proto", "x-forwarded-host")}
+        if external_host:
+            headers["X-Forwarded-Proto"] = "https"
+            headers["X-Forwarded-Host"] = external_host
+        body = base64.b64decode(item.get("body_b64", "")) if item.get("body_b64") else None  # type: ignore[arg-type]
+
+        from .config import build_local_warpgate_tls_context
+        ctx = build_local_warpgate_tls_context()
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
+        try:
+            safe_url = _build_safe_local_url(local_base_url, path)
+        except ValueError as exc:
+            code = 403 if "Admin" in str(exc) else 400
+            client.post_proxy_response(req_id, code, {"Content-Type": "text/plain"}, base64.b64encode(str(exc).encode("utf-8")).decode("ascii"))
+            return
+        req = urllib.request.Request(safe_url, data=body, headers=headers, method=method)
+        try:
+            with opener.open(req, timeout=12) as resp:
+                raw = resp.read(16 * 1024 * 1024)
+                hdrs = _rewrite_headers(dict(resp.headers.items()), local_base_url, external_host)
+                client.post_proxy_response(req_id, resp.status, hdrs, base64.b64encode(raw).decode("ascii"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read(2 * 1024 * 1024)
+            hdrs = _rewrite_headers(dict(exc.headers.items()), local_base_url, external_host)
+            client.post_proxy_response(req_id, exc.code, hdrs, base64.b64encode(raw).decode("ascii"))
+        except OSError as exc:
+            client.post_proxy_response(req_id, 502, {"Content-Type": "text/plain"}, base64.b64encode(str(exc).encode("utf-8")).decode("ascii"))
+    finally:
+        _HTTP_PROXY_SEMAPHORE.release()
+
+
+def _proxy_one_request(client: ApprovalClient, local_base_url: str, external_host: str = "", async_http: bool = False) -> bool:
     item = client.poll_next_proxy_request()
     if not item:
         return False
     if item.get("type") == "ws_stream":
         threading.Thread(target=_bridge_ws_stream, args=(client, local_base_url, item), daemon=True).start()
         return True
-    req_id = str(item["req_id"])
-    method = str(item.get("method", "GET"))
-    path = str(item.get("path", "/"))
-    headers = dict(item.get("headers") or {})
-    if external_host:
-        headers["X-Forwarded-Proto"] = "https"
-        headers["X-Forwarded-Host"] = external_host
-    body = base64.b64decode(item.get("body_b64", "")) if item.get("body_b64") else None
-
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
-    try:
-        safe_url = _build_safe_local_url(local_base_url, path)
-    except ValueError as exc:
-        client.post_proxy_response(req_id, 400, {"Content-Type": "text/plain"}, base64.b64encode(str(exc).encode("utf-8")).decode("ascii"))
+    if not _HTTP_PROXY_SEMAPHORE.acquire(blocking=not async_http):
+        req_id = str(item.get("req_id", ""))
+        if req_id:
+            client.post_proxy_response(req_id, 503, {"Content-Type": "text/plain"}, base64.b64encode(b"Proxy concurrency limit reached").decode("ascii"))
         return True
-    req = urllib.request.Request(safe_url, data=body, headers=headers, method=method)
-    try:
-        with opener.open(req, timeout=12) as resp:
-            raw = resp.read()
-            hdrs = _rewrite_headers(dict(resp.headers.items()), local_base_url, external_host)
-            client.post_proxy_response(req_id, resp.status, hdrs, base64.b64encode(raw).decode("ascii"))
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
-        hdrs = _rewrite_headers(dict(exc.headers.items()), local_base_url, external_host)
-        client.post_proxy_response(req_id, exc.code, hdrs, base64.b64encode(raw).decode("ascii"))
-    except OSError as exc:
-        client.post_proxy_response(req_id, 502, {"Content-Type": "text/plain"}, base64.b64encode(str(exc).encode("utf-8")).decode("ascii"))
+    if async_http:
+        threading.Thread(
+            target=_handle_http_proxy_item,
+            args=(client, local_base_url, external_host, item),
+            daemon=True,
+        ).start()
+        return True
+    _handle_http_proxy_item(client, local_base_url, external_host, item)
     return True
 
 
@@ -294,10 +496,34 @@ def run_daemon_loop(
         def _proxy_bg() -> None:
             while True:
                 try:
-                    _proxy_one_request(client, local_base_url, external_host=external_host)
+                    _proxy_one_request(client, local_base_url, external_host=external_host, async_http=True)
                 except Exception:
                     time.sleep(2.0)
         threading.Thread(target=_proxy_bg, daemon=True).start()
+
+    def _run_mcp_async(c_id: str, c_args: List[str]) -> None:
+        try:
+            res = execute_mcp_command(c_args, approval_client=client)
+            client.post_command_result(c_id, res["status"], res["result_text"])
+        except Exception as exc:
+            err_payload = json.dumps({"exit_code": 1, "stdout": "", "stderr": f"Daemon MCP worker error: {exc}"})
+            try:
+                client.post_command_result(c_id, "FAILED", err_payload)
+            except Exception:
+                pass
+        finally:
+            _MCP_EXEC_SEMAPHORE.release()
+
+    if not once:
+        def _expired_sweep_bg() -> None:
+            while True:
+                try:
+                    if GrantRegistry().list_expired():
+                        cli_runner(["revoke", "--expired"])
+                except Exception:
+                    pass
+                time.sleep(60.0)
+        threading.Thread(target=_expired_sweep_bg, daemon=True).start()
 
     while True:
         cmd = client.poll_next_command()
@@ -306,10 +532,22 @@ def run_daemon_loop(
             action = str(cmd.get("action", ""))
             args = list(cmd.get("args") or [])
             if action.strip().lower() == "mcp_exec":
-                res = execute_mcp_command(args, approval_client=client)
+                if once:
+                    res = execute_mcp_command(args, approval_client=client)
+                    client.post_command_result(cmd_id, res["status"], res["result_text"])
+                else:
+                    if _MCP_EXEC_SEMAPHORE.acquire(blocking=False):
+                        threading.Thread(target=_run_mcp_async, args=(cmd_id, args), daemon=True).start()
+                    else:
+                        busy_payload = json.dumps({
+                            "exit_code": 126,
+                            "stdout": "",
+                            "stderr": "OpsAirlock daemon busy: max concurrent MCP commands reached.",
+                        })
+                        client.post_command_result(cmd_id, "FAILED", busy_payload)
             else:
                 res = execute_remote_action(action, args, cli_runner=cli_runner)
-            client.post_command_result(cmd_id, res["status"], res["result_text"])
+                client.post_command_result(cmd_id, res["status"], res["result_text"])
             processed += 1
         if once:
             return processed

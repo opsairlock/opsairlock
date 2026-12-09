@@ -113,6 +113,7 @@ class ApprovalClient:
         path: str,
         payload: Optional[Dict[str, Any]] = None,
         with_auth: bool = True,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         self._validate_router_url_scheme()
         url = f"{self.router_url}{path}"
@@ -120,6 +121,8 @@ class ApprovalClient:
         headers: Dict[str, str] = {"Accept": "application/json", "User-Agent": f"OpsAirlock-CLI/{__version__}"}
         if with_auth and self.router_token:
             headers["Authorization"] = f"Bearer {self.router_token}"
+        if extra_headers:
+            headers.update(extra_headers)
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -129,7 +132,7 @@ class ApprovalClient:
 
     def start_pairing(
         self,
-        channel_type: str = "telegram",
+        channel_type: str = "slack",
         on_pair_url: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Initiate zero-ID pairing via clickable URL / QR page and poll for issued token."""
@@ -150,7 +153,9 @@ class ApprovalClient:
 
         deadline = time.monotonic() + self.timeout_seconds
         while time.monotonic() < deadline:
-            state = self._request("GET", f"/api/v1/pair/{pair_code}", with_auth=False)
+            poll_secret = str(started.get("poll_secret", "") or "")
+            extra_hdrs = {"X-Pair-Secret": poll_secret} if poll_secret else None
+            state = self._request("GET", f"/api/v1/pair/{pair_code}", with_auth=False, extra_headers=extra_hdrs)
             status = str(state.get("status", "PENDING")).upper()
             if status == "COMPLETED" and state.get("token"):
                 return state
@@ -298,6 +303,38 @@ class ApprovalClient:
         if str(state.get("command", "")) != command:
             return False
         return True
+
+    def consume_approval(self, approval_id: str, actor: str, command: str) -> bool:
+        """Atomically consume an APPROVED ticket on the Router (single-use across daemon restarts)."""
+        if not self.is_configured or not approval_id:
+            return False
+        try:
+            res = self._request(
+                "POST",
+                f"/api/v1/approvals/{approval_id}/consume",
+                payload={"actor": actor, "command": command},
+                with_auth=True,
+            )
+            return bool(res.get("consumed"))
+        except urllib.error.HTTPError:
+            return False
+        except Exception:
+            return False
+
+    def revoke_agent_tokens(self, actor: str = "", revoke_all: bool = False) -> int:
+        """Revoke minted oat_* agent tokens on the Router during opsairlock revoke."""
+        if not self.is_configured:
+            return 0
+        try:
+            res = self._request(
+                "POST",
+                "/api/v1/agent-tokens/revoke",
+                payload={"actor": actor, "all": bool(revoke_all)},
+                with_auth=True,
+            )
+            return int(res.get("revoked", 0))
+        except Exception:
+            return 0
 
     def mint_agent_token(self, actor: str, expires_at: str) -> Optional[str]:
         """Mint a least-privilege agent-scoped token (oat_*) so AI agents never receive the admin router token."""

@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opsairlock"
-version = "0.4.0"
+version = "0.5.3"
 description = "60-second zero-trust access airlock, OS sandbox, and Slack-first control plane for AI Agents and freelancers."
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = {text = "AGPL-3.0-only"}
 authors = [{name = "OpsAirlock", email = "hello@opsairlock.com"}]
 requires-python = ">=3.9"
 dependencies = []

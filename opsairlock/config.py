@@ -8,6 +8,7 @@ import os
 import secrets
 import shutil
 import socket
+import ssl
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -23,6 +24,10 @@ def get_home() -> Path:
     override = os.environ.get("OPSAIRLOCK_HOME", "").strip()
     base = Path(override).expanduser() if override else Path.home() / ".opsairlock"
     base.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
     return base
 
 
@@ -120,7 +125,7 @@ def validate_uninstall_home(home: Path) -> Path:
 def save_env(values: Dict[str, str], home: Optional[Path] = None) -> Path:
     """Write .env.airlock with atomic 0600 permissions."""
     path = env_file_path(home)
-    lines = [f"{k}={v}" for k, v in sorted(values.items())]
+    lines = [f"{str(k).replace(chr(10), '').replace(chr(13), '')}={str(v).replace(chr(10), '').replace(chr(13), '')}" for k, v in sorted(values.items())]
     return write_secret_file(path, "\n".join(lines) + "\n")
 
 
@@ -145,6 +150,28 @@ def build_base_url(env: Dict[str, str]) -> str:
     if port == "443":
         return f"https://{host}"
     return f"https://{host}:{port}"
+
+
+def build_local_warpgate_tls_context(home: Optional[Path] = None) -> ssl.SSLContext:
+    """Build TLS context pinned to local warpgate-data/tls.certificate.pem when present (blocks local MITM)."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    base = home or get_home()
+    cert_path = base / "warpgate-data" / "tls.certificate.pem"
+    if cert_path.is_file():
+        try:
+            ctx.load_verify_locations(cafile=str(cert_path))
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            return ctx
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load local Warpgate TLS certificate {cert_path}: {exc}") from exc
+    if (base / ".env.airlock").is_file() and os.environ.get("OPSAIRLOCK_ALLOW_INSECURE_LOOPBACK_TLS", "0") != "1":
+        raise RuntimeError(
+            f"Local Warpgate TLS certificate not found at {cert_path} (fail-closed). "
+            "Ensure Warpgate initialized or set OPSAIRLOCK_ALLOW_INSECURE_LOOPBACK_TLS=1 to override."
+        )
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
 
 
 def local_api_base_url(env: Dict[str, str]) -> str:
@@ -245,7 +272,7 @@ services:
     container_name: opsairlock-core
     restart: unless-stopped
     env_file:
-      - .env.airlock
+      - .env.warpgate
     ports:
 {ports_yaml}
     volumes:
@@ -275,6 +302,9 @@ def write_runtime_files(
     base = home or get_home()
     (base / "warpgate-data").mkdir(parents=True, exist_ok=True)
     env_path = save_env(env, home=base)
+    wg_env_path = base / ".env.warpgate"
+    wg_key = env.get("WARPGATE_ENCRYPTION_KEY", "")
+    write_secret_file(wg_env_path, f"WARPGATE_ENCRYPTION_KEY={wg_key}\n")
     compose_path = base / "docker-compose.yml"
     compose_path.write_text(
         render_docker_compose(env, enable_agent_ssh=enable_agent_ssh),

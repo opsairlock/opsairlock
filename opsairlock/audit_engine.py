@@ -24,7 +24,7 @@ RISK_RULES: List[Tuple[str, str, re.Pattern[str], str]] = [
         "CRITICAL",
         "PERSISTENCE_INSTALL",
         re.compile(
-            r"(\bcrontab\b|/etc/cron|/etc/systemd/system|systemctl\s+enable|>>\s*~/\.(bashrc|profile))",
+            r"(\bcrontab\b|/etc/cron|/etc/systemd/system|systemctl\s+enable|(>>|tee\s+-a)\s+~/?\.(bashrc|bash_profile|profile|zshrc))",
             re.IGNORECASE,
         ),
         "Potential persistence mechanism installed (cron, systemd, or shell profile).",
@@ -42,7 +42,7 @@ RISK_RULES: List[Tuple[str, str, re.Pattern[str], str]] = [
         "CRITICAL",
         "DESTRUCTIVE_OPS",
         re.compile(
-            r"(rm\s+-rf\s+/(\s|$|\*)|\bmkfs\b|\bdd\s+if=|DROP\s+DATABASE|TRUNCATE\s+TABLE)",
+            r"(rm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r)\s+(/|~/|\./|\S+/\*)|\bfind\b.*\s-delete\b|\bmkfs\b|\bdd\s+if=|DROP\s+DATABASE|TRUNCATE\s+TABLE)",
             re.IGNORECASE,
         ),
         "Destructive filesystem or database operation detected.",
@@ -67,13 +67,31 @@ RISK_RULES: List[Tuple[str, str, re.Pattern[str], str]] = [
         "Firewall or network policy modification detected.",
     ),
     (
-        "WARNING",
+        "CRITICAL",
         "REMOTE_SCRIPT_EXEC",
         re.compile(
-            r"((curl|wget)\s+[^|]+\|\s*(sh|bash|zsh|python3?))",
+            r"(((curl|wget)\s+[^|]+\|\s*(sh|bash|zsh|python3?))|(base64\s+(-d|--decode)[^|]*\|\s*(sh|bash|zsh|python3?))|((curl|wget)\s+.*(-o|-O)\s+\S+.*(&&|;)\s*(sh|bash|chmod\s+\+x))|((sh|bash|zsh|source|\.)\s+<\(\s*(curl|wget)\b))",
             re.IGNORECASE,
         ),
-        "Downloaded remote script piped directly into an interpreter.",
+        "Downloaded or decoded remote script executed via interpreter or process substitution.",
+    ),
+    (
+        "CRITICAL",
+        "INTERPRETER_BYPASS",
+        re.compile(
+            r"(\b(python3?|perl|ruby|node|php)\s+(-c|-e|-r)\s+.*(os\.system|subprocess|pty|socket|exec|eval|visudo|sudoers|authorized_keys|crontab|rm\s+-)|\beval\s+.*(base64|curl|wget|\$\())",
+            re.IGNORECASE,
+        ),
+        "Inline interpreter or eval command attempting privileged/obfuscated execution.",
+    ),
+    (
+        "CRITICAL",
+        "SUDO_PRIV_OP",
+        re.compile(
+            r"(?:\b|/)sudo\b.*(\bdocker\b|\bsystemctl\b|\bchmod\b|\bchown\b|\brm\b|\bsh\b|\bbash\b|\bpython3?\b|\bsu\b|\s-[islu]\b)",
+            re.IGNORECASE,
+        ),
+        "Privileged sudo operation (docker compose, systemctl, or elevated command) requires human approval.",
     ),
 ]
 

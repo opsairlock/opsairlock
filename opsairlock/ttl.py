@@ -63,6 +63,20 @@ class GrantRegistry:
         data = json.loads(raw)
         return data if isinstance(data, list) else []
 
+    def _with_lock(self, fn):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        try:
+            import fcntl
+            with open(lock_path, "a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    return fn()
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        except ImportError:
+            return fn()
+
     def _save(self, records: List[Dict[str, Any]]) -> None:
         write_secret_file(self.path, json.dumps(records, indent=2) + "\n")
 
@@ -93,10 +107,12 @@ class GrantRegistry:
             "revoked_at": None,
             "note": note,
         }
-        records = self._load()
-        records.append(record)
-        self._save(records)
-        return record
+        def _do():
+            records = self._load()
+            records.append(record)
+            self._save(records)
+            return record
+        return self._with_lock(_do)
 
     def list_all(self) -> List[Dict[str, Any]]:
         return self._load()
@@ -117,17 +133,19 @@ class GrantRegistry:
         username: str,
         now: Optional[datetime] = None,
     ) -> bool:
-        records = self._load()
-        updated = False
-        revoked_ts = iso_utc(now or utc_now())
-        for rec in records:
-            if rec.get("username") == username and rec.get("status") == "active":
-                rec["status"] = "revoked"
-                rec["revoked_at"] = revoked_ts
-                updated = True
-        if updated:
-            self._save(records)
-        return updated
+        def _do():
+            records = self._load()
+            updated = False
+            revoked_ts = iso_utc(now or utc_now())
+            for rec in records:
+                if rec.get("username") == username and rec.get("status") == "active":
+                    rec["status"] = "revoked"
+                    rec["revoked_at"] = revoked_ts
+                    updated = True
+            if updated:
+                self._save(records)
+            return updated
+        return self._with_lock(_do)
 
     def has_active_agent_grants(self) -> bool:
         return any(r.get("mode") == "agent" for r in self.list_active())
@@ -164,17 +182,25 @@ def schedule_auto_revoke(
         except subprocess.SubprocessError:
             pass
 
+    if not re.match(r"^[a-zA-Z0-9._-]{1,48}$", username):
+        raise ValueError(f"Unsafe username for auto-revoke scheduler: {username!r}")
     if shutil.which("crontab"):
-        run_at = utc_now() + timedelta(seconds=ttl_seconds)
-        cron_line = (
-            f"{run_at.minute} {run_at.hour} {run_at.day} {run_at.month} * "
-            f"{cli_bin} revoke --expired # opsairlock:{username}"
-        )
+        import shlex
+        from .config import get_home
+        sweep_marker = "# opsairlock-auto-sweep"
+        home_env = shlex.quote(str(get_home()))
+        safe_bin = shlex.quote(cli_bin)
+        cron_line = f"*/5 * * * * OPSAIRLOCK_HOME={home_env} {safe_bin} revoke --expired {sweep_marker}"
         existing = subprocess.run(
             ["crontab", "-l"], capture_output=True, text=True
         )
         current = existing.stdout if existing.returncode == 0 else ""
-        updated = current.rstrip("\n") + "\n" + cron_line + "\n"
+        kept = [
+            ln for ln in current.splitlines()
+            if ln.strip() and "# opsairlock:" not in ln and sweep_marker not in ln
+        ]
+        kept.append(cron_line)
+        updated = "\n".join(kept) + "\n"
         proc = subprocess.run(
             ["crontab", "-"], input=updated, capture_output=True, text=True
         )
