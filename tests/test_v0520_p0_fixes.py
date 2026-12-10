@@ -1,4 +1,4 @@
-"""Regression tests for OpsAirlock client v0.5.24 P0 fixes.
+"""Regression tests for OpsAirlock client v0.5.25 P0 fixes.
 
 Covers:
 - C-P0-1: Direct-SSH MCP `_build_direct_ssh_cmd` places `--` BEFORE destination.
@@ -44,7 +44,7 @@ def _load_priv_helper():
 
 class V0520P0FixesTests(unittest.TestCase):
     def test_version_is_0520(self) -> None:
-        self.assertEqual(__version__, "0.5.24")
+        self.assertEqual(__version__, "0.5.25")
 
     def test_c_p0_1_direct_ssh_places_double_dash_before_destination(self) -> None:
         srv = OpsAirlockMCPServer(host="vps.example.com", ssh_port=2222, user="agent-ops-a1", target="prod")
@@ -78,7 +78,7 @@ class V0520P0FixesTests(unittest.TestCase):
 
     def test_c_p0_2_post_chown_toctou_revalidation_before_sudoers(self) -> None:
         ph = _load_priv_helper()
-        base = Path(__file__).resolve().parents[1] / ".tmp_toctou_test"
+        base = Path(__file__).resolve().parents[1] / "opsairlock_v0520_toctou_test"
         wd = base / "app"
         try:
             wd.mkdir(parents=True, exist_ok=True)
