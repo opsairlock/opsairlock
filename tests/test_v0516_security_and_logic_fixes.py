@@ -1,4 +1,4 @@
-"""v0.5.28 pre-launch P0 security & logic regression tests."""
+"""v0.5.29 pre-launch P0 security & logic regression tests."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def _load_priv_helper():
 
 class TestV0516SecurityAndLogicFixes(unittest.TestCase):
     def test_version_is_0_5_16(self) -> None:
-        self.assertEqual(__version__, "0.5.28")
+        self.assertEqual(__version__, "0.5.29")
 
     def test_priv_helper_visudo_failure_triggers_teardown(self) -> None:
         helper = _load_priv_helper()
