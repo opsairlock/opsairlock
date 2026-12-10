@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpsAirlock v0.5.27 Installer — installs to root-owned /opt/opsairlock + /usr/local/sbin/opsairlock-priv-helper
+# OpsAirlock v0.5.28 Installer — installs to root-owned /opt/opsairlock + /usr/local/sbin/opsairlock-priv-helper
 INSTALL_DIR="/opt/opsairlock"
 HELPER_DST="/usr/local/sbin/opsairlock-priv-helper"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,4 +39,4 @@ sudo chmod 0755 "${INSTALL_DIR}/bin/opsairlock" "${INSTALL_DIR}/bin/opsairlock-m
 sudo ln -sf "${INSTALL_DIR}/bin/opsairlock" /usr/local/bin/opsairlock
 sudo ln -sf "${INSTALL_DIR}/bin/opsairlock-mcp" /usr/local/bin/opsairlock-mcp
 install_priv_helper
-echo "Installed opsairlock v0.5.27 to /usr/local/bin/opsairlock"
+echo "Installed opsairlock v0.5.28 to /usr/local/bin/opsairlock"

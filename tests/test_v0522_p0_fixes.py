@@ -1,4 +1,4 @@
-"""Regression tests for OpsAirlock client v0.5.27 P0 fixes.
+"""Regression tests for OpsAirlock client v0.5.28 P0 fixes.
 
 Covers:
 1. ApprovalClient.revoke_agent_tokens propagates transport/HTTP errors instead
@@ -11,7 +11,7 @@ Covers:
    scheduler failure rolls back cleanly without leaving a ghost active grant.
 4. audit_deploy_compose_risks fails closed (returns non-empty warning) when
    reading docker-compose.yml raises OSError.
-5. Version alignment matches v0.5.27.
+5. Version alignment matches v0.5.28.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from opsairlock.ttl import GrantRegistry
 
 class TestV0522P0Fixes(unittest.TestCase):
     def test_version_alignment(self) -> None:
-        self.assertEqual(__version__, "0.5.27")
+        self.assertEqual(__version__, "0.5.28")
 
     def test_revoke_agent_tokens_propagates_errors_and_cli_exits_nonzero(self) -> None:
         client = ApprovalClient(
