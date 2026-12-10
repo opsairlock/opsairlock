@@ -210,7 +210,7 @@ def execute_mcp_command(
     elif allowed_prefixes_raw and not critical_hits:
         prefixes = [px.strip() for px in allowed_prefixes_raw.split(",") if px.strip()]
         cmd_strip = command.strip()
-        has_shell_meta = any(tok in cmd_strip for tok in (";", "&", "|", "`", "$(", "\n", "\r", ">", "<", "\x00"))
+        has_shell_meta = any(tok in cmd_strip for tok in (";", "&", "|", "`", "$(", "$", "*", "?", "[", "\n", "\r", ">", "<", "\x00"))
         if prefixes and (has_shell_meta or not any(cmd_strip == px or cmd_strip.startswith(px + " ") for px in prefixes)):
             critical_hits = [{"rule_id": "POLICY_OUTSIDE_WHITELIST", "severity": "CRITICAL"}]
             rule_ids = list(rule_ids) + ["POLICY_OUTSIDE_WHITELIST"]

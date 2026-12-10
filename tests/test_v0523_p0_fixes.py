@@ -1,9 +1,9 @@
-"""Regression tests for OpsAirlock client v0.5.30 P0 fixes.
+"""Regression tests for OpsAirlock client v0.5.31 P0 fixes.
 
 Covers:
 1. Client P0-5: opsairlock-priv-helper deploy profile uses `chown -h -R` on
    `<workdir>/workspace` and rejects symlinked `<workdir>/workspace`.
-2. Version alignment across __version__, pyproject.toml, server.json, and install.sh (v0.5.30).
+2. Version alignment across __version__, pyproject.toml, server.json, and install.sh (v0.5.31).
 """
 
 from __future__ import annotations
@@ -31,12 +31,12 @@ def _load_priv_helper():
 
 class TestV0523P0Fixes(unittest.TestCase):
     def test_version_alignment(self) -> None:
-        self.assertEqual(__version__, "0.5.30")
+        self.assertEqual(__version__, "0.5.31")
         root = Path(__file__).resolve().parent.parent
-        self.assertIn('version = "0.5.30"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.5.31"', (root / "pyproject.toml").read_text(encoding="utf-8"))
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
-        self.assertEqual(sj["version"], "0.5.30")
-        self.assertIn("v0.5.30", (root / "install.sh").read_text(encoding="utf-8"))
+        self.assertEqual(sj["version"], "0.5.31")
+        self.assertIn("v0.5.31", (root / "install.sh").read_text(encoding="utf-8"))
 
     def test_p0_5_deploy_uses_chown_no_dereference_and_blocks_workspace_symlink(self) -> None:
         ph = _load_priv_helper()

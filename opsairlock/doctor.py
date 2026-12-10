@@ -46,6 +46,13 @@ def check_sshd_config(sshd_text: Optional[str] = None) -> Dict[str, str]:
                 "status": "YELLOW",
                 "detail": "Unable to read /etc/ssh/sshd_config (run with sufficient permissions).",
             }
+        conf_d = Path("/etc/ssh/sshd_config.d")
+        if conf_d.is_dir():
+            for drop_in in sorted(conf_d.glob("*.conf")):
+                try:
+                    sshd_text += "\n" + drop_in.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    pass
 
     risky = []
     for raw in sshd_text.splitlines():

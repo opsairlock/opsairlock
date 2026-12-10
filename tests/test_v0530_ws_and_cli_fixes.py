@@ -1,4 +1,4 @@
-"""v0.5.30 regression tests: WebSocket X-Forwarded-Host/Proto, stderr capture, and non-UID-1000 TLS cert chmod."""
+"""v0.5.31 regression tests: WebSocket X-Forwarded-Host/Proto, stderr capture, and non-UID-1000 TLS cert chmod."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from opsairlock.daemon import _bridge_ws_stream_inner, execute_remote_action
 
 class TestV0530WsAndCliFixes(unittest.TestCase):
     def test_version_is_0530(self) -> None:
-        self.assertEqual(__version__, "0.5.30")
+        self.assertEqual(__version__, "0.5.31")
 
     def test_execute_remote_action_captures_stderr(self) -> None:
         def _failing_runner(argv):

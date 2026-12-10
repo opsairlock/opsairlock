@@ -74,6 +74,31 @@ def _validate_workdir(workdir: Any) -> str:
 
 
 
+def _validate_ancestors_no_symlink(
+    wd: Path,
+    *,
+    label: str = "workdir",
+    require_root_ownership: bool = False,
+    ignore_missing: bool = False,
+) -> None:
+    """Check every existing ancestor component for symlinks (and optional root-only ownership)."""
+    cur = Path("/")
+    for part in wd.parts[1:-1]:
+        cur = cur / part
+        if not os.path.lexists(str(cur)):
+            if ignore_missing:
+                continue
+            raise ValueError(f"{label} ancestor does not exist: {cur}")
+        st_anc = os.lstat(str(cur))
+        if stat.S_ISLNK(st_anc.st_mode):
+            raise ValueError(f"Refusing {label} with symlink ancestor: {cur}")
+        if require_root_ownership:
+            if st_anc.st_uid != 0:
+                raise ValueError(f"Refusing {label} under non-root-owned ancestor {cur} (uid={st_anc.st_uid})")
+            if st_anc.st_mode & 0o022:
+                raise ValueError(f"Refusing {label} under group/world-writable ancestor: {cur}")
+
+
 def _validate_deploy_workdir_and_compose(
     workdir: str,
     require_root_ownership: Optional[bool] = None,
@@ -87,18 +112,7 @@ def _validate_deploy_workdir_and_compose(
     if not wd.is_dir():
         raise ValueError(f"Deploy workdir does not exist or is not a directory: {workdir}")
 
-    # Check every ancestor component for symlinks and (under root boundary) root-only ownership
-    cur = Path("/")
-    for part in wd.parts[1:-1]:
-        cur = cur / part
-        st_anc = os.lstat(str(cur))
-        if stat.S_ISLNK(st_anc.st_mode):
-            raise ValueError(f"Refusing deploy workdir with symlink ancestor: {cur}")
-        if enforce_root:
-            if st_anc.st_uid != 0:
-                raise ValueError(f"Refusing deploy workdir under non-root-owned ancestor {cur} (uid={st_anc.st_uid})")
-            if st_anc.st_mode & 0o022:
-                raise ValueError(f"Refusing deploy workdir under group/world-writable ancestor: {cur}")
+    _validate_ancestors_no_symlink(wd, label="deploy workdir", require_root_ownership=enforce_root, ignore_missing=False)
 
     compose_path = wd / "docker-compose.yml"
     env_path = wd / ".env"
@@ -456,6 +470,8 @@ def handle_provision(
         workdir = _validate_workdir(payload.get("workdir"))
         if os.path.lexists(workdir) and os.path.islink(workdir):
             raise ValueError(f"Refusing symlink workdir: {workdir}")
+        if profile == "workspace":
+            _validate_ancestors_no_symlink(Path(workdir), label="workspace workdir", require_root_ownership=False, ignore_missing=True)
         if profile == "deploy":
             _validate_deploy_workdir_and_compose(
                 workdir,
@@ -510,6 +526,15 @@ def handle_provision(
                 if rc != 0:
                     raise RuntimeError(f"useradd failed with exit code {rc} for {os_user} (refusing existing-user reuse)")
                 user_created = True
+            if profile == "workspace" and cmd[0] == "/bin/mkdir" and runner is None and workdir:
+                _validate_ancestors_no_symlink(Path(workdir), label="workspace workdir", require_root_ownership=False, ignore_missing=False)
+                dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    wfd = os.open(workdir, dir_flags)
+                except OSError as exc:
+                    raise ValueError(f"Refusing unsafe workspace workdir (O_NOFOLLOW/O_DIRECTORY): {workdir}") from exc
+                os.close(wfd)
+                _validate_workdir(os.path.realpath(workdir))
             if profile == "workspace" and os.path.basename(cmd[0]) == "setfacl" and rc != 0:
                 raise RuntimeError(f"Workspace setfacl failed (rc={rc}) on {' '.join(cmd)}")
             if profile == "deploy" and cmd[0] in ("/bin/chown", "/bin/chmod") and rc != 0:

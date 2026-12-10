@@ -1,4 +1,4 @@
-"""Regression tests for OpsAirlock client v0.5.30 P0 fixes.
+"""Regression tests for OpsAirlock client v0.5.31 P0 fixes.
 
 Covers:
 1. _has_active_human_grant returns False when there are no grants, only agent
@@ -6,7 +6,7 @@ Covers:
    non-expired human grant exists.
 2. run_daemon_loop's _proxy_bg does NOT poll /api/v1/proxy/next while idle
    (no active human grant), eliminating idle self-DDoS against Router.
-3. Version alignment matches v0.5.30.
+3. Version alignment matches v0.5.31.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ class _FakeApprovalClient:
 
 class TestV0521P0Fixes(unittest.TestCase):
     def test_version_alignment(self) -> None:
-        self.assertEqual(__version__, "0.5.30")
+        self.assertEqual(__version__, "0.5.31")
 
     def test_has_active_human_grant_gates_correctly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -1,4 +1,4 @@
-"""Regression tests for OpsAirlock client v0.5.30 P0 fixes.
+"""Regression tests for OpsAirlock client v0.5.31 P0 fixes.
 
 Covers:
 1. P0-1: execute_mcp_command enforces timeout inside the os_user UID boundary via
@@ -10,7 +10,7 @@ Covers:
 3. P0-3: sandbox.build_sandbox_plan uses `chown -h` / `chown -h -R` for deploy
    profile, and sandbox.apply_sandbox_plan fails closed for deploy/workspace
    when root-owned /usr/local/sbin/opsairlock-priv-helper is absent.
-4. Version alignment across __version__, pyproject.toml, server.json, and install.sh (v0.5.30).
+4. Version alignment across __version__, pyproject.toml, server.json, and install.sh (v0.5.31).
 """
 
 from __future__ import annotations
@@ -34,13 +34,13 @@ from opsairlock.ws_codec import client_ws_handshake, relay_ws_pair
 
 class TestV0524P0Fixes(unittest.TestCase):
     def test_version_alignment(self) -> None:
-        self.assertEqual(__version__, "0.5.30")
+        self.assertEqual(__version__, "0.5.31")
         root = Path(__file__).resolve().parent.parent
-        self.assertIn('version = "0.5.30"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.5.31"', (root / "pyproject.toml").read_text(encoding="utf-8"))
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
-        self.assertEqual(sj["version"], "0.5.30")
-        self.assertEqual(sj["packages"][0]["version"], "0.5.30")
-        self.assertIn("v0.5.30", (root / "install.sh").read_text(encoding="utf-8"))
+        self.assertEqual(sj["version"], "0.5.31")
+        self.assertEqual(sj["packages"][0]["version"], "0.5.31")
+        self.assertIn("v0.5.31", (root / "install.sh").read_text(encoding="utf-8"))
 
     def test_p0_1_mcp_exec_uses_in_sandbox_timeout_and_handles_rc_124(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -743,7 +743,9 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
                 client.delete_target_by_name(f"{rec_target}-{os_user}")
             except Exception:
                 pass
-        if teardown_ok:
+        if args.dry_run:
+            print(f"[dry-run] Would revoke access for '{uname}' ({os_user}); recordings preserved.")
+        elif teardown_ok:
             registry.mark_revoked(uname)
             print(f"Revoked access for '{uname}'. Temporary OS account deleted; recordings preserved.")
         else:
@@ -767,11 +769,14 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
             print(f"Cleaned orphaned temporary OS account '{orphan_user}'.")
 
     if not is_router_mode and not registry.has_active_agent_grants() and env:
-        paths = write_runtime_files(env, enable_agent_ssh=False, home=home)
-        _sync_warpgate_yaml(home, env, enable_agent_ssh=False)
-        if not args.dry_run and paths["compose"].exists():
-            subprocess.run(["docker", "compose", "-f", str(paths["compose"]), "up", "-d"], check=False)
-        print("No active Agent grants remain; Agent SSH port closed.")
+        if args.dry_run:
+            print("[dry-run] Would update runtime files and close Agent SSH port if no active Agent grants remain.")
+        else:
+            paths = write_runtime_files(env, enable_agent_ssh=False, home=home)
+            _sync_warpgate_yaml(home, env, enable_agent_ssh=False)
+            if paths["compose"].exists():
+                subprocess.run(["docker", "compose", "-f", str(paths["compose"]), "up", "-d"], check=False)
+            print("No active Agent grants remain; Agent SSH port closed.")
 
     print("")
     print("--- Verify Clean Teardown on Your VPS ---")

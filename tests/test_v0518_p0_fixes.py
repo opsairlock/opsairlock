@@ -1,4 +1,4 @@
-"""Regression tests for OpsAirlock client v0.5.30 P0 fixes.
+"""Regression tests for OpsAirlock client v0.5.31 P0 fixes.
 
 Covers:
 - P0-2: Free-port install (`--proxy standalone` / `--proxy caddy`) completes cleanly
@@ -28,7 +28,7 @@ from opsairlock.mcp_server import OpsAirlockMCPServer
 
 class TestV0518P0Fixes(unittest.TestCase):
     def test_version_is_0_5_18(self) -> None:
-        self.assertEqual(__version__, "0.5.30")
+        self.assertEqual(__version__, "0.5.31")
 
     def test_p0_2_free_port_install_skips_connect_and_daemon(self) -> None:
         for proxy_mode in ("standalone", "caddy"):

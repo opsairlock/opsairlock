@@ -96,7 +96,7 @@ Remote Deploy Guardrail: In Mode 1 (Slack), remote commands cannot issue `--prof
 
 OpsAirlock includes an MCP server (`opsairlock-mcp`) so AI coding agents (Claude Code, Cursor, Codex) run inside an isolated `agent-ops-*` sandbox without holding root SSH keys.
 
-- In **Mode 1 (Slack)**: MCP routes over zero-port HTTPS 443 through the Approval Router. High-risk commands trigger interactive Slack `[Approve] / [Deny]` cards and fail closed on denial or timeout. For strict production hosts, set `OPSAIRLOCK_MCP_APPROVAL_MODE=all` or `OPSAIRLOCK_MCP_ALLOWED_PREFIXES` in `~/.opsairlock/.env.airlock`.
+- In **Mode 1 (Slack)**: MCP routes over zero-port HTTPS 443 through the Approval Router. Default `risk` mode flags common destructive/secret commands as an audit heuristic; for strict production `workspace`/`deploy` hosts, set `OPSAIRLOCK_MCP_APPROVAL_MODE=all` or `OPSAIRLOCK_MCP_ALLOWED_PREFIXES` in `~/.opsairlock/.env.airlock` so every non-whitelisted command requires interactive Slack `[Approve] / [Deny]` confirmation.
 - In **Mode 2 (Free-Port CLI)**: `opsairlock grant agent` outputs an MCP config with `OPSAIRLOCK_TRANSPORT=ssh` (direct SSH to your Warpgate port) and no Router credentials. Commands execute directly inside the OS sandbox (`readonly` / `workspace` / `deploy`) with full local Warpgate and MCP audit logging.
 
 Example `.mcp.json` (Mode 1):

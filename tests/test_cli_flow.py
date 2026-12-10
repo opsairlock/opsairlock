@@ -78,8 +78,8 @@ class TestCLIFlow(unittest.TestCase):
                 with redirect_stdout(buf):
                     rc = main(["revoke", "--all", "--dry-run"])
                 self.assertEqual(rc, 0)
-                self.assertIn("Revoked access for 'human-ops-alice'", buf.getvalue())
-                self.assertIn("Revoked access for 'agent-ops-claude'", buf.getvalue())
+                self.assertIn("[dry-run] Would revoke access for 'human-ops-alice'", buf.getvalue())
+                self.assertIn("[dry-run] Would revoke access for 'agent-ops-claude'", buf.getvalue())
             finally:
                 if old_home is None:
                     os.environ.pop("OPSAIRLOCK_HOME", None)
