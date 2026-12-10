@@ -1,4 +1,4 @@
-"""Regression test for v0.5.25 release workflow dependency installation."""
+"""Regression test for v0.5.27 release workflow dependency installation."""
 
 from __future__ import annotations
 
@@ -20,12 +20,12 @@ class TestV0525CIFix(unittest.TestCase):
 
     def test_version_alignment_v0525(self) -> None:
         root = Path(__file__).resolve().parent.parent
-        self.assertEqual(__version__, "0.5.25")
-        self.assertIn('version = "0.5.25"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, "0.5.27")
+        self.assertIn('version = "0.5.27"', (root / "pyproject.toml").read_text(encoding="utf-8"))
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
-        self.assertEqual(sj["version"], "0.5.25")
-        self.assertEqual(sj["packages"][0]["version"], "0.5.25")
-        self.assertIn("v0.5.25", (root / "install.sh").read_text(encoding="utf-8"))
+        self.assertEqual(sj["version"], "0.5.27")
+        self.assertEqual(sj["packages"][0]["version"], "0.5.27")
+        self.assertIn("v0.5.27", (root / "install.sh").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

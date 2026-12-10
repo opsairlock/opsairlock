@@ -3,7 +3,7 @@
   "name": "io.github.opsairlock/opsairlock-mcp",
   "title": "OpsAirlock MCP",
   "description": "Fail-closed MCP guardrail for sandboxed Linux access with Slack approvals and local session audit.",
-  "version": "0.5.24",
+  "version": "0.5.27",
   "websiteUrl": "https://opsairlock.com",
   "repository": {
     "url": "https://github.com/opsairlock/opsairlock",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "opsairlock",
-      "version": "0.5.24",
+      "version": "0.5.27",
       "transport": {
         "type": "stdio"
       }
