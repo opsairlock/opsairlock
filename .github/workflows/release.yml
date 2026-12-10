@@ -39,7 +39,9 @@ jobs:
           PY
 
       - name: Run unit tests
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          python3 -m pip install -e .
+          python3 -m unittest discover -s tests -v
 
       - name: Build distributions
         run: |
