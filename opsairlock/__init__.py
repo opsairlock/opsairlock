@@ -1,6 +1,6 @@
 """OpsAirlock — Zero-Trust Access Airlock, OS Sandbox & Slack-First Control Plane."""
 
-__version__ = "0.5.29"
+__version__ = "0.5.30"
 PRODUCT_NAME = "OpsAirlock"
 PRODUCT_URL = "https://opsairlock.com"
 DEFAULT_ROUTER_URL = "https://router.opsairlock.com"

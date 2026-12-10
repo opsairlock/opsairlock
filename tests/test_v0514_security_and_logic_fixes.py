@@ -277,7 +277,7 @@ class TestV0514SecurityAndLogicFixes(unittest.TestCase):
         self.assertEqual(captured_plans[0]["expire_date"], expected_os_exp)
 
     def test_approval_client_url_validation_and_version(self) -> None:
-        self.assertEqual(__version__, "0.5.29")
+        self.assertEqual(__version__, "0.5.30")
         c = ApprovalClient("http://evil.example.com", "oar_tok")
         with self.assertRaises(ValueError):
             c._validate_router_url_scheme()

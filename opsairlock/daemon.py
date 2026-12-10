@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 
 from .ws_codec import client_ws_handshake, relay_ws_pair
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
@@ -134,7 +134,7 @@ def execute_remote_action(
         prev_dispatch = os.environ.get("OPSAIRLOCK_SLACK_DISPATCH")
         os.environ["OPSAIRLOCK_SLACK_DISPATCH"] = "1"
         try:
-            with redirect_stdout(buf):
+            with redirect_stdout(buf), redirect_stderr(buf):
                 rc = cli_runner([act] + list(args))
             out = buf.getvalue().strip() or f"Command '{act}' finished (rc={rc})."
             return {"status": "COMPLETED" if rc == 0 else "FAILED", "result_text": out[:3500]}
@@ -350,16 +350,26 @@ def _build_safe_local_url(local_base_url: str, path: str, allow_admin: bool = Fa
     return target_url
 
 
-def _bridge_ws_stream(client: ApprovalClient, local_base_url: str, item: Dict[str, object]) -> None:
+def _bridge_ws_stream(
+    client: ApprovalClient,
+    local_base_url: str,
+    item: Dict[str, object],
+    external_host: str = "",
+) -> None:
     if not _WS_BRIDGE_SEMAPHORE.acquire(blocking=False):
         return
     try:
-        _bridge_ws_stream_inner(client, local_base_url, item)
+        _bridge_ws_stream_inner(client, local_base_url, item, external_host=external_host)
     finally:
         _WS_BRIDGE_SEMAPHORE.release()
 
 
-def _bridge_ws_stream_inner(client: ApprovalClient, local_base_url: str, item: Dict[str, object]) -> None:
+def _bridge_ws_stream_inner(
+    client: ApprovalClient,
+    local_base_url: str,
+    item: Dict[str, object],
+    external_host: str = "",
+) -> None:
     import re as _re
     stream_id = str(item.get("stream_id", ""))
     if not _re.fullmatch(r"ws_[a-f0-9]{8,32}", stream_id):
@@ -372,8 +382,11 @@ def _bridge_ws_stream_inner(client: ApprovalClient, local_base_url: str, item: D
     raw_headers = dict(item.get("headers") or {})  # type: ignore[arg-type]
     ws_headers = {
         k: v for k, v in raw_headers.items()
-        if str(k).lower() not in ("host", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-for", "sec-websocket-extensions")
+        if str(k).lower() not in ("host", "x-forwarded-host", "x-forwarded-proto", "sec-websocket-extensions")
     }
+    if external_host:
+        ws_headers["X-Forwarded-Proto"] = "https"
+        ws_headers["X-Forwarded-Host"] = external_host
 
     local_parsed = urllib.parse.urlparse(local_base_url)
     local_host = local_parsed.hostname or "127.0.0.1"
@@ -530,7 +543,7 @@ def _proxy_one_request(client: ApprovalClient, local_base_url: str, external_hos
     if not item:
         return False
     if item.get("type") == "ws_stream":
-        threading.Thread(target=_bridge_ws_stream, args=(client, local_base_url, item), daemon=True).start()
+        threading.Thread(target=_bridge_ws_stream, args=(client, local_base_url, item, external_host), daemon=True).start()
         return True
     if not _HTTP_PROXY_SEMAPHORE.acquire(blocking=not async_http):
         req_id = str(item.get("req_id", ""))

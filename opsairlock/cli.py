@@ -106,6 +106,16 @@ def _sync_warpgate_yaml(
         )
         cfg_path.write_text(patched, encoding="utf-8")
         subprocess.run(["sudo", "chown", "-R", "1000:1000", str(home / "warpgate-data")], check=False)
+        _ensure_warpgate_tls_cert_readable(home / "warpgate-data")
+
+
+def _ensure_warpgate_tls_cert_readable(data_dir: Path) -> None:
+    """Allow non-UID-1000 host users to read Warpgate's public TLS cert while keeping tls.key.pem 0600."""
+    if data_dir.exists():
+        subprocess.run(["sudo", "chmod", "755", str(data_dir)], check=False)
+        cert_file = data_dir / "tls.certificate.pem"
+        if cert_file.exists():
+            subprocess.run(["sudo", "chmod", "644", str(cert_file)], check=False)
 
 
 def _resolve_opsairlock_bin() -> str:
@@ -326,6 +336,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             )
         _sync_warpgate_yaml(home, env, enable_agent_ssh=False)
         subprocess.run(["sudo", "chown", "-R", "1000:1000", str(data_dir)], check=False)
+        _ensure_warpgate_tls_cert_readable(data_dir)
         subprocess.run(
             ["docker", "compose", "-f", str(paths["compose"]), "up", "-d", "--force-recreate"],
             check=True,

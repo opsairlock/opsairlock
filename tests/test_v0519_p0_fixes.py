@@ -1,4 +1,4 @@
-"""Regression tests for OpsAirlock client v0.5.29 P0 fixes.
+"""Regression tests for OpsAirlock client v0.5.30 P0 fixes.
 
 Covers:
 1. caddy mode binds Agent SSH port (2222) on 0.0.0.0 when enable_agent_ssh=True,
@@ -22,7 +22,7 @@ from opsairlock.config import render_docker_compose, save_env
 
 class TestV0519P0Fixes(unittest.TestCase):
     def test_version_bumped_to_0_5_19(self):
-        self.assertEqual(__version__, "0.5.29")
+        self.assertEqual(__version__, "0.5.30")
 
     def test_caddy_mode_exposes_agent_ssh_port_while_keeping_http_local(self):
         caddy_compose = render_docker_compose(
