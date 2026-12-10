@@ -20,10 +20,10 @@ class TestSecurityHardeningV040(unittest.TestCase):
         plan = build_sandbox_plan("deploy", "agent-ops-1234", workdir="/srv/myapp")
         cmds = plan["commands"]
         # Root owns /srv/myapp and docker-compose.yml; sandbox user only owns /srv/myapp/workspace
-        self.assertIn(["sudo", "chown", "root:root", "/srv/myapp"], cmds)
-        self.assertIn(["sudo", "chown", "root:root", "/srv/myapp/docker-compose.yml"], cmds)
-        self.assertIn(["sudo", "chown", "-R", "agent-ops-1234:agent-ops-1234", "/srv/myapp/workspace"], cmds)
-        self.assertNotIn(["sudo", "chown", "-R", "agent-ops-1234:agent-ops-1234", "/srv/myapp"], cmds)
+        self.assertIn(["sudo", "chown", "-h", "root:root", "/srv/myapp"], cmds)
+        self.assertIn(["sudo", "chown", "-h", "root:root", "/srv/myapp/docker-compose.yml"], cmds)
+        self.assertIn(["sudo", "chown", "-h", "-R", "agent-ops-1234:agent-ops-1234", "/srv/myapp/workspace"], cmds)
+        self.assertNotIn(["sudo", "chown", "-h", "-R", "agent-ops-1234:agent-ops-1234", "/srv/myapp"], cmds)
         sudoers = str(plan["sudoers_content"])
         self.assertNotIn("logs *", sudoers)
         self.assertIn("logs --tail=200", sudoers)
@@ -206,7 +206,7 @@ class TestSecurityHardeningV040(unittest.TestCase):
 
         # 3. Deploy profile stages sudoers inside /etc/sudoers.d/ (not /tmp) and locks .env
         plan = build_sandbox_plan("deploy", "agent-ops-d2", workdir="/srv/app2")
-        self.assertIn(["sudo", "chown", "root:root", "/srv/app2/.env"], plan["commands"])
+        self.assertIn(["sudo", "chown", "-h", "root:root", "/srv/app2/.env"], plan["commands"])
         self.assertIn(["sudo", "chmod", "600", "/srv/app2/.env"], plan["commands"])
         executed = apply_sandbox_plan(plan, runner=lambda c, input_text=None: None)
         self.assertFalse(any(len(c) >= 3 and str(c[2]).startswith("/tmp/") for c in executed))
@@ -497,7 +497,7 @@ class TestSecurityHardeningV040(unittest.TestCase):
             def __init__(self, rc): self.returncode = rc
         def _failing_runner(cmd, input_text=None):
             calls.append(cmd)
-            if cmd[:3] == ["sudo", "chown", "root:root"] and cmd[-1].endswith("docker-compose.yml"):
+            if cmd[:2] == ["sudo", "chown"] and "root:root" in cmd and cmd[-1].endswith("docker-compose.yml"):
                 return _Res(1)
             return _Res(0)
         with self.assertRaises(RuntimeError):
@@ -539,7 +539,7 @@ class TestSecurityHardeningV040(unittest.TestCase):
                 captured_sched["cli_bin"] = cli_bin
                 return {"backend": "dry-run", "command": f"{cli_bin} revoke --expired"}
 
-            with patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}),                  patch.object(cli_mod, "_resolve_opsairlock_bin", return_value="/home/ubuntu/.local/bin/opsairlock"),                  patch.object(cli_mod, "schedule_auto_revoke", side_effect=fake_sched):
+            with patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home), "OPSAIRLOCK_SLACK_DISPATCH": "1"}),                  patch.object(cli_mod, "_resolve_opsairlock_bin", return_value="/home/ubuntu/.local/bin/opsairlock"),                  patch.object(cli_mod, "schedule_auto_revoke", side_effect=fake_sched):
                 rc = cli_mod.main(["grant", "human", "--profile", "readonly", "--ttl", "1h", "--name", "Alice", "--dry-run"])
             self.assertEqual(rc, 0)
             self.assertEqual(captured_sched.get("username"), "human-ops-alice")
@@ -812,6 +812,273 @@ class TestSecurityHardeningV040(unittest.TestCase):
                 else:
                     os.environ["OPSAIRLOCK_MCP_ALLOWED_PREFIXES"] = old_wl
 
+
+    def test_v054_security_hardening(self) -> None:
+        """v0.5.4: WS 1MB cap + fast XOR, sudoers env_reset, fail-closed release.yml checksum."""
+        from opsairlock.sandbox import render_sudoers_whitelist
+        from opsairlock.ws_codec import MAX_WS_FRAME_BYTES, _xor_mask
+
+        # 1. WS 1MB cap & fast _xor_mask round-trip
+        self.assertEqual(MAX_WS_FRAME_BYTES, 1 * 1024 * 1024)
+        mk = b"\xaa\xbb\xcc\xdd"
+        for sz in (0, 1, 7, 65536, 150003):
+            sample = bytes((i * 17) & 0xFF for i in range(sz))
+            expected = bytes(b ^ mk[i % 4] for i, b in enumerate(sample))
+            self.assertEqual(_xor_mask(sample, mk), expected)
+            self.assertEqual(_xor_mask(expected, mk), sample)
+
+        # 2. Sudoers includes Defaults:<user> env_reset
+        sudoers = render_sudoers_whitelist("human-ops-v054", "/srv/app", service_unit="app.service")
+        self.assertIn("Defaults:human-ops-v054 env_reset", sudoers)
+
+        # 3. release.yml fails closed on checksum verification
+        repo_root = Path(__file__).resolve().parent.parent
+        rel_yml = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("if curl -fsSL -o checksums.txt", rel_yml)
+        self.assertIn("sha256sum -c -", rel_yml)
+
+
+    def test_v055_prelaunch_security_fixes(self) -> None:
+        """v0.5.5: Warpgate admin pw env, obfuscation audit, deploy workspace subdir block, remote workdir fail-closed, MCP key cache & SECRET_ACCESS HITL, uninstall revoke."""
+        import base64
+        from unittest.mock import patch
+        from opsairlock.audit_engine import classify_command, render_terminal
+        from opsairlock.daemon import _CLI_RUNNER_LOCK, execute_remote_action
+        from opsairlock.mcp_server import OpsAirlockMCPServer
+        from opsairlock.sandbox import audit_deploy_compose_risks, render_daemon_sudoers_whitelist
+
+        # 1. Command obfuscation & /tmp script execution caught as CRITICAL
+        for cmd in (
+            r"s\udo docker compose up -d",
+            'r""m -rf /',
+            "bash /tmp/evil.sh",
+            r"echo $'\x72\x6d' -rf /",
+        ):
+            hits = classify_command(cmd)
+            self.assertTrue(any(h["severity"] == "CRITICAL" for h in hits), f"Expected CRITICAL for {cmd!r}")
+
+        for sec_cmd in ('cat .e""nv', "cat /etc/shadow", "cat ~/.aws/credentials"):
+            hits = classify_command(sec_cmd)
+            self.assertTrue(any(h["rule_id"] == "SECRET_ACCESS" for h in hits), f"Expected SECRET_ACCESS for {sec_cmd!r}")
+
+        # 2. Deploy compose audit blocks workspace subdir mount & workspace symlink
+        with tempfile.TemporaryDirectory() as td:
+            cf = Path(td) / "docker-compose.yml"
+            cf.write_text(
+                "services:\n  app:\n    image: nginx\n    volumes:\n      - ./workspace/sub:/data\n",
+                encoding="utf-8",
+            )
+            warns = " ".join(audit_deploy_compose_risks(cf))
+            self.assertIn("workspace/", warns)
+            ws_link = Path(td) / "workspace"
+            ws_link.symlink_to("/tmp")
+            warns2 = " ".join(audit_deploy_compose_risks(cf))
+            self.assertIn("workspace in deploy workdir is a symlink", warns2)
+
+        # 3. Remote grant --workdir fails closed by default when OPSAIRLOCK_ALLOWED_WORKDIRS is unset
+        with tempfile.TemporaryDirectory() as td:
+            old_home = os.environ.get("OPSAIRLOCK_HOME")
+            old_req = os.environ.get("OPSAIRLOCK_REQUIRE_ALLOWED_WORKDIRS")
+            old_wl = os.environ.get("OPSAIRLOCK_ALLOWED_WORKDIRS")
+            os.environ["OPSAIRLOCK_HOME"] = td
+            os.environ.pop("OPSAIRLOCK_REQUIRE_ALLOWED_WORKDIRS", None)
+            os.environ.pop("OPSAIRLOCK_ALLOWED_WORKDIRS", None)
+            try:
+                res = execute_remote_action(
+                    "grant", ["human", "--profile", "workspace", "--workdir", "/srv/myapp"], lambda a: 0
+                )
+                self.assertEqual(res["status"], "FAILED")
+                self.assertIn("OPSAIRLOCK_ALLOWED_WORKDIRS", res["result_text"])
+            finally:
+                if old_home is None:
+                    os.environ.pop("OPSAIRLOCK_HOME", None)
+                else:
+                    os.environ["OPSAIRLOCK_HOME"] = old_home
+                if old_req is not None:
+                    os.environ["OPSAIRLOCK_REQUIRE_ALLOWED_WORKDIRS"] = old_req
+                if old_wl is not None:
+                    os.environ["OPSAIRLOCK_ALLOWED_WORKDIRS"] = old_wl
+
+        # 4. MCP server caches ephemeral key and escalates SECRET_ACCESS to HITL when dry_run=False
+        with tempfile.TemporaryDirectory() as td:
+            b64_key = base64.b64encode(b"FAKE-TEST-KEY-DATA").decode("ascii")
+            old_b64 = os.environ.get("OPSAIRLOCK_SSH_KEY_B64")
+            os.environ["OPSAIRLOCK_SSH_KEY_B64"] = b64_key
+            try:
+                srv = OpsAirlockMCPServer(
+                    host="127.0.0.1",
+                    user="agent-ops-v055",
+                    target="prod",
+                    audit_log=Path(td) / "mcp.jsonl",
+                    dry_run=False,
+                )
+                with patch("opsairlock.mcp_server.atexit.register") as mock_atexit:
+                    p1 = srv._resolve_ssh_key_path()
+                    p2 = srv._resolve_ssh_key_path()
+                    self.assertEqual(p1, p2)
+                    self.assertEqual(mock_atexit.call_count, 1)
+                # Without router configured, SECRET_ACCESS must fail closed
+                res = srv.execute_remote_command("cat /app/.env")
+                self.assertEqual(res["exit_code"], 126)
+                self.assertEqual(res["verdict"], "DENIED_NO_ROUTER")
+            finally:
+                if old_b64 is None:
+                    os.environ.pop("OPSAIRLOCK_SSH_KEY_B64", None)
+                else:
+                    os.environ["OPSAIRLOCK_SSH_KEY_B64"] = old_b64
+
+        # 5. Scoped daemon sudoers template & thread lock & router replay hint
+        daemon_sudoers = render_daemon_sudoers_whitelist("ubuntu")
+        self.assertIn("Defaults:ubuntu env_reset", daemon_sudoers)
+        self.assertNotIn("NOPASSWD: ALL", daemon_sudoers)
+        self.assertIsNotNone(_CLI_RUNNER_LOCK)
+
+        term = render_terminal({
+            "generated_at": "2026-12-09T00:00:00Z",
+            "overall_status": "GREEN",
+            "summary": {"total_sessions": 1, "total_commands": 1, "critical_count": 0, "warning_count": 0},
+            "findings": [],
+            "sessions": [{"session_id": "s1", "actor": "human-ops-1", "channel": "HUMAN_WEB_SSH", "remote_ip": "1.2.3.4", "command_count": 1, "replay_url": "https://s-abc.opsairlock.com/@warpgate/admin#/sessions/s1"}],
+        })
+        self.assertIn("ssh -L 8888:127.0.0.1:8888", term)
+
+        # 6. cli.py passes WARPGATE_ADMIN_PASSWORD via -e env (not CLI arg) to unattended-setup
+        cli_src = (Path(__file__).resolve().parent.parent / "opsairlock" / "cli.py").read_text(encoding="utf-8")
+        self.assertIn('"-e", "WARPGATE_ADMIN_PASSWORD"', cli_src)
+        self.assertIn("remove_auto_revoke_cron()", cli_src)
+
+    def test_v056_prelaunch_security_fixes(self) -> None:
+        """v0.5.6: YAML flow-style compose bind mount detection, complete daemon sudoers whitelist, and /bin/bash mcp_exec."""
+        from opsairlock.sandbox import audit_deploy_compose_risks, render_daemon_sudoers_whitelist
+
+        # 1. YAML flow-style bind mounts and inline directives caught by audit_deploy_compose_risks
+        with tempfile.TemporaryDirectory() as td:
+            cf = Path(td) / "docker-compose.yml"
+            cf.write_text(
+                "services:\n  app:\n    image: nginx\n    volumes:\n      - {type: bind, source: /etc, target: /host_etc}\n",
+                encoding="utf-8",
+            )
+            warns = " ".join(audit_deploy_compose_risks(cf))
+            self.assertIn("sensitive host", warns.lower())
+
+            cf.write_text(
+                "services:\n  app:\n    image: nginx\n    volumes:\n      - {type: bind, source: ../secrets, target: /s}\n",
+                encoding="utf-8",
+            )
+            self.assertIn("..", " ".join(audit_deploy_compose_risks(cf)))
+
+            cf.write_text(
+                "services:\n  app:\n    image: nginx\n    volumes:\n      - {type: bind, source: ./workspace/sub, target: /w}\n",
+                encoding="utf-8",
+            )
+            self.assertIn("workspace/", " ".join(audit_deploy_compose_risks(cf)))
+
+            cf.write_text(
+                "services:\n  app: {image: nginx, pid: host, cap_add: [SYS_ADMIN]}\n",
+                encoding="utf-8",
+            )
+            w_flow = " ".join(audit_deploy_compose_risks(cf))
+            self.assertIn("pid: host", w_flow)
+            self.assertIn("cap_add", w_flow)
+
+        # 2. render_daemon_sudoers_whitelist (hardened in v0.5.7: no sudoers.d tee/mv, no ALL,!root)
+        ds = render_daemon_sudoers_whitelist("ubuntu")
+        self.assertNotIn("NOPASSWD: ALL", ds)
+        self.assertNotIn("/usr/bin/tee /etc/sudoers.d/", ds)
+        self.assertNotIn("/usr/bin/mv /etc/sudoers.d/", ds)
+        self.assertNotIn("ALL=(ALL,!root)", ds)
+        self.assertIn("Runas_Alias OPSAIRLOCK_SANDBOX = %opsairlock-sandbox", ds)
+        self.assertIn("ubuntu ALL=(OPSAIRLOCK_SANDBOX) NOPASSWD: /bin/bash --noprofile --norc -c *", ds)
+        self.assertIn("/usr/local/sbin/opsairlock-priv-helper", ds)
+
+        # 3. daemon.py uses absolute /bin/bash in mcp_exec
+        daemon_src = (Path(__file__).resolve().parent.parent / "opsairlock" / "daemon.py").read_text(encoding="utf-8")
+        self.assertIn('"/bin/bash", "--noprofile", "--norc", "-c"', daemon_src)
+
+
+    def test_v057_security_audit_hardening(self) -> None:
+        """v0.5.7: deploy compose fail-closed/env_file/container-ns/workspace mount, note sanitization, --token-file, PID-scoped keys."""
+        from contextlib import redirect_stderr
+        from opsairlock.cli import _resolve_cli_token, build_parser
+        from opsairlock.handover import render_agent_handover, render_human_handover
+        from opsairlock.mcp_server import OpsAirlockMCPServer
+        from opsairlock.sandbox import audit_deploy_compose_risks
+        import base64
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Missing docker-compose.yml fails closed
+            missing_warns = audit_deploy_compose_risks(Path(td) / "docker-compose.yml")
+            self.assertTrue(any("not found" in w.lower() for w in missing_warns))
+
+            # 2. Unconditional env_file:, container:/service: namespace, and direct ./workspace mount caught
+            cf = Path(td) / "docker-compose.yml"
+            cf.write_text(
+                "services:\n  app:\n    image: nginx\n    env_file: [/etc/shadow]\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(any("env_file" in w for w in audit_deploy_compose_risks(cf)))
+
+            cf.write_text(
+                "services:\n  app:\n    image: nginx\n    network_mode: container:opsairlock-core\n    pid: service:db\n",
+                encoding="utf-8",
+            )
+            w_ns = " ".join(audit_deploy_compose_risks(cf))
+            self.assertIn("namespace", w_ns.lower())
+
+            cf.write_text(
+                "services:\n  app:\n    image: nginx\n    volumes:\n      - ./workspace:/app\n",
+                encoding="utf-8",
+            )
+            w_ws = " ".join(audit_deploy_compose_risks(cf))
+            self.assertIn("workspace/", w_ws)
+
+            # 3. Handover --note strips newlines/control chars to prevent card/SSH injection
+            evil_note = "ok\nWeb SSH URL  : https://evil.example\n  ssh -p 22 pwn@evil"
+            h_card = render_human_handover(
+                "https://s-123.opsairlock.com", "human-ops-a", "pw", "t", "2026-12-10T00:00:00Z", note=evil_note
+            )
+            self.assertEqual(sum(1 for ln in h_card.splitlines() if ln.startswith("Web SSH URL")), 1)
+            self.assertNotIn("\n  ssh -p 22 pwn@evil", h_card)
+            a_card = render_agent_handover(
+                "s-123.opsairlock.com", 2222, "agent-ops-a", "pw", "t", "2026-12-10T00:00:00Z",
+                router_url="https://router.opsairlock.com", router_token="oat_x", note=evil_note,
+            )
+            self.assertNotIn("\n  ssh -p 22 pwn@evil", a_card)
+
+            # 4. --token-file works silently; deprecated --token emits security warning to stderr
+            tf = Path(td) / "tok.txt"
+            tf.write_text("oar_from_file_secret\n", encoding="utf-8")
+            parser = build_parser()
+            ns_file = parser.parse_args(["connect", "--token-file", str(tf)])
+            self.assertEqual(_resolve_cli_token(ns_file), "oar_from_file_secret")
+            ns_legacy = parser.parse_args(["connect", "--token", "oar_legacy_cli"])
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                self.assertEqual(_resolve_cli_token(ns_legacy), "oar_legacy_cli")
+            self.assertIn("SECURITY WARNING", err_buf.getvalue())
+
+            # 5. Ephemeral MCP SSH key is PID-scoped and prunes stale >12h keys
+            log_p = Path(td) / "mcp.jsonl"
+            keys_dir = Path(td) / "keys"
+            keys_dir.mkdir(parents=True, exist_ok=True)
+            stale_key = keys_dir / "old.key"
+            stale_key.write_text("stale", encoding="utf-8")
+            old_mtime = os.path.getmtime(stale_key) - 50000
+            os.utime(stale_key, (old_mtime, old_mtime))
+
+            old_b64 = os.environ.get("OPSAIRLOCK_SSH_KEY_B64")
+            os.environ["OPSAIRLOCK_SSH_KEY_B64"] = base64.b64encode(b"FAKEKEY").decode("ascii")
+            try:
+                srv = OpsAirlockMCPServer(host="127.0.0.1", user="agent-ops-k", target="t", dry_run=True, audit_log=log_p)
+                kp = srv._resolve_ssh_key_path()
+                self.assertIsNotNone(kp)
+                self.assertIn(f".{os.getpid()}.key", str(kp))
+                self.assertFalse(stale_key.exists())
+            finally:
+                if old_b64 is None:
+                    os.environ.pop("OPSAIRLOCK_SSH_KEY_B64", None)
+                else:
+                    os.environ["OPSAIRLOCK_SSH_KEY_B64"] = old_b64
 
 if __name__ == "__main__":
     unittest.main()

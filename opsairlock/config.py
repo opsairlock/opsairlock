@@ -78,19 +78,45 @@ def generate_password(length: int = 20) -> str:
 
 
 def write_secret_file(path: Path, content: str | bytes, append: bool = False) -> Path:
-    """Atomically create/write sensitive file with 0600 permissions (eliminates 0644 creation race)."""
+    """Atomically create/write sensitive file with 0600 permissions (eliminates 0644 & truncate races)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
     raw = content.encode("utf-8") if isinstance(content, str) else content
-    fd = os.open(str(path), flags, 0o600)
+    if append:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return path
+
+    if os.path.islink(str(path)):
+        raise OSError(f"Refusing to overwrite symlink: {path}")
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, 0o600)
     try:
-        os.write(fd, raw)
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(str(tmp_path), str(path))
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -261,7 +287,7 @@ def render_docker_compose(
     bind_addr = "0.0.0.0" if proxy_mode == "standalone" else "127.0.0.1"
     ports_block = [f'      - "{bind_addr}:{listen_port}:8888"']
     if enable_agent_ssh:
-        ssh_bind = "0.0.0.0" if proxy_mode == "standalone" else "127.0.0.1"
+        ssh_bind = "127.0.0.1" if proxy_mode == "router" else "0.0.0.0"
         ports_block.append(f'      - "{ssh_bind}:{agent_ssh_port}:2222"')
 
     ports_yaml = "\n".join(ports_block)

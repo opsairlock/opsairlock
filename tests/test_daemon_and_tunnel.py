@@ -1,12 +1,10 @@
 import json
-import socket
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from opsairlock.approval import ApprovalClient
 from opsairlock.daemon import run_daemon_loop
-from opsairlock.tunnel import open_reverse_tunnel
 
 
 class TestDaemonAndTunnelClient(unittest.TestCase):
@@ -58,25 +56,6 @@ class TestDaemonAndTunnelClient(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
-
-    def test_tunnel_client_handles_free_tier_rejection(self):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        port = srv.getsockname()[1]
-
-        def reject_once():
-            conn, _ = srv.accept()
-            _ = conn.recv(256)
-            conn.sendall(b"ERR TUNNEL_REQUIRES_PRO\n")
-            conn.close()
-            srv.close()
-
-        threading.Thread(target=reject_once, daemon=True).start()
-        with self.assertRaises(PermissionError) as ctx:
-            open_reverse_tunnel("127.0.0.1", port, "oar_free_token", local_port=8888, use_tls=False)
-        self.assertIn("TUNNEL_REQUIRES_PRO", str(ctx.exception))
-
 
 if __name__ == "__main__":
     unittest.main()

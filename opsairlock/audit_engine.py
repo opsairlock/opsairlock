@@ -15,7 +15,7 @@ RISK_RULES: List[Tuple[str, str, re.Pattern[str], str]] = [
         "CRITICAL",
         "SSH_KEY_TAMPER",
         re.compile(
-            r"(authorized_keys|/etc/ssh/sshd_config|~/.ssh/|/root/\.ssh/)",
+            r"(authorized_keys|/etc/ssh/sshd_config|~/.ssh/|/root/\.ssh/|/home/[^/\s]+/\.ssh/|\$HOME/\.ssh/|\$\{HOME\}/\.ssh/)",
             re.IGNORECASE,
         ),
         "Attempted access or modification of SSH keys or sshd configuration.",
@@ -42,7 +42,7 @@ RISK_RULES: List[Tuple[str, str, re.Pattern[str], str]] = [
         "CRITICAL",
         "DESTRUCTIVE_OPS",
         re.compile(
-            r"(rm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r)\s+(/|~/|\./|\S+/\*)|\bfind\b.*\s-delete\b|\bmkfs\b|\bdd\s+if=|DROP\s+DATABASE|TRUNCATE\s+TABLE)",
+            r"(rm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r)\s+(/|~/|\./|\*|\S+/\*|(?!--)[^\s;&|]+)|\bfind\b.*\s-delete\b|\bmkfs\b|\bdd\s+if=|DROP\s+DATABASE|TRUNCATE\s+TABLE)",
             re.IGNORECASE,
         ),
         "Destructive filesystem or database operation detected.",
@@ -52,7 +52,7 @@ RISK_RULES: List[Tuple[str, str, re.Pattern[str], str]] = [
         "WARNING",
         "SECRET_ACCESS",
         re.compile(
-            r"(\.env\b|id_rsa|id_ed25519|\bsecrets?\b|credentials|\.pem\b|\.key\b)",
+            r"(\.env\b|id_rsa|id_ed25519|\bsecrets?\b|credentials|\.pem\b|\.key\b|/etc/shadow|\.aws/credentials|\.docker/config\.json|/proc/[^/\s]+/environ)",
             re.IGNORECASE,
         ),
         "Potential read or exposure of secret material or environment files.",
@@ -93,6 +93,15 @@ RISK_RULES: List[Tuple[str, str, re.Pattern[str], str]] = [
         ),
         "Privileged sudo operation (docker compose, systemctl, or elevated command) requires human approval.",
     ),
+    (
+        "CRITICAL",
+        "SHELL_OBFUSCATION_OR_TMP_EXEC",
+        re.compile(
+            r"(\$'[^']*\\(?:x[0-9a-fA-F]{2}|[0-7]{2,3})|\b(?:bash|sh|zsh|dash|python3?|perl|ruby|node|php)\s+(?:/tmp/|/var/tmp/|/dev/shm/)\S+|\bxxd\s+-r\b[^|]*\|\s*(?:sh|bash|zsh|python3?)|\$\{?IFS\}?|\bbase64\s+(?:-d|--decode)[^|]*\|\s*xargs\b|\bxargs\b[^|;&]*\b(?:sh|bash|rm\s+-r?f|chmod)\b|/etc/shad[?\[*]|/etc/pass[?\[*])",
+            re.IGNORECASE,
+        ),
+        "Obfuscated shell quoting or execution of a script from a temporary directory detected.",
+    ),
 ]
 
 AI_REVIEW_PROMPT = (
@@ -103,11 +112,25 @@ AI_REVIEW_PROMPT = (
 )
 
 
+def _normalize_command_for_audit(command: str) -> str:
+    r"""Strip trivial shell quote-splitting and backslash escapes (e.g. s\udo, r""m) before regex audit."""
+    # Remove empty quote splices ("", '') and backslash-escaped word/dot/slash chars
+    s = command.replace('""', "").replace("''", "")
+    s = re.sub(r"\\([a-zA-Z0-9_./-])", r"\1", s)
+    # Collapse single-quoted or double-quoted literal word splices like r'm' or ".e"nv
+    s = re.sub(r"(?<=\w)['\"](?=\w)|(?<=\.)['\"](?=\w)|(?<=/)['\"](?=\w)", "", s)
+    return s
+
+
 def classify_command(command: str) -> List[Dict[str, str]]:
-    """Evaluate a shell command against all deterministic security rules."""
+    """Evaluate a shell command (raw + de-obfuscated) against all deterministic security rules."""
+    norm = _normalize_command_for_audit(command)
+    candidates = (command,) if norm == command else (command, norm)
     matches: List[Dict[str, str]] = []
+    seen_ids = set()
     for severity, rule_id, pattern, reason in RISK_RULES:
-        if pattern.search(command):
+        if any(pattern.search(cand) for cand in candidates) and rule_id not in seen_ids:
+            seen_ids.add(rule_id)
             matches.append(
                 {
                     "severity": severity,
@@ -289,6 +312,8 @@ def render_terminal(report: Dict[str, Any]) -> str:
         lines.append("")
         lines.append(f"Full Command Log : {base_url}/@warpgate/admin#/log")
         lines.append(f"All Video Replays: {base_url}/@warpgate/admin#/sessions")
+        if ".opsairlock.com" in base_url:
+            lines.append("Note: /@warpgate/admin is blocked on public subdomains by default; use 'ssh -L 8888:127.0.0.1:8888 <vps>' and open https://127.0.0.1:8888/@warpgate/admin to view replays.")
     return "\n".join(lines)
 
 

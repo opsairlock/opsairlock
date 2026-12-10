@@ -26,6 +26,16 @@ def iso_utc(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def parse_iso(ts: str) -> datetime:
+    s = str(ts or "").strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def parse_iso_utc(raw: str) -> datetime:
     return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 
@@ -90,10 +100,11 @@ class GrantRegistry:
         workdir: Optional[str] = None,
         note: str = "",
         now: Optional[datetime] = None,
+        expires_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         delta = parse_ttl(ttl_str)
         created = now or utc_now()
-        expires = created + delta
+        expires = parse_iso(expires_at) if expires_at else (created + delta)
         record = {
             "username": username,
             "mode": mode,
@@ -124,7 +135,14 @@ class GrantRegistry:
         ref = now or utc_now()
         expired = []
         for rec in self.list_active():
-            if parse_iso_utc(rec["expires_at"]) <= ref:
+            raw_exp = rec.get("expires_at")
+            if not raw_exp:
+                continue
+            try:
+                exp_dt = parse_iso(str(raw_exp))
+            except ValueError:
+                continue
+            if exp_dt <= ref:
                 expired.append(rec)
         return expired
 
@@ -165,11 +183,18 @@ def schedule_auto_revoke(
             "delay_seconds": str(ttl_seconds),
         }
 
+    if not re.match(r"^[a-zA-Z0-9._-]{1,48}$", username):
+        raise ValueError(f"Unsafe username for auto-revoke scheduler: {username!r}")
+
     if shutil.which("systemd-run"):
-        unit_name = f"opsairlock-revoke-{username}"
+        import secrets
+        from .config import get_home
+        unit_name = f"opsairlock-revoke-{username}-{secrets.token_hex(4)}"
         cmd = [
             "systemd-run",
             "--user",
+            "--collect",
+            f"--setenv=OPSAIRLOCK_HOME={get_home()}",
             f"--unit={unit_name}",
             f"--on-active={ttl_seconds}s",
             cli_bin,
@@ -181,9 +206,6 @@ def schedule_auto_revoke(
             return {"scheduler": "systemd-run", "unit": unit_name}
         except subprocess.SubprocessError:
             pass
-
-    if not re.match(r"^[a-zA-Z0-9._-]{1,48}$", username):
-        raise ValueError(f"Unsafe username for auto-revoke scheduler: {username!r}")
     if shutil.which("crontab"):
         import shlex
         from .config import get_home
@@ -211,3 +233,22 @@ def schedule_auto_revoke(
         "scheduler": "manual-sweep",
         "hint": f"Run '{cli_bin} revoke --expired' periodically via cron.",
     }
+
+
+def remove_auto_revoke_cron() -> bool:
+    """Remove OpsAirlock auto-sweep entries from the current user crontab."""
+    if not shutil.which("crontab"):
+        return False
+    existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    if existing.returncode != 0 or not existing.stdout.strip():
+        return False
+    orig_lines = existing.stdout.splitlines()
+    kept = [
+        ln for ln in orig_lines
+        if "# opsairlock-auto-sweep" not in ln and "# opsairlock:" not in ln
+    ]
+    if len(kept) == len(orig_lines):
+        return False
+    updated = ("\n".join(kept) + "\n") if kept else ""
+    proc = subprocess.run(["crontab", "-"], input=updated, capture_output=True, text=True)
+    return proc.returncode == 0

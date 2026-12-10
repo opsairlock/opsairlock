@@ -60,6 +60,9 @@ class OpsAirlockMCPServer:
             if os.path.isfile(expanded):
                 return expanded
         if self.ssh_key_b64:
+            cached = getattr(self, "_ephemeral_key_file", None)
+            if isinstance(cached, Path) and cached.is_file():
+                return str(cached)
             try:
                 raw_key = base64.b64decode(self.ssh_key_b64.encode("ascii"))
             except Exception:
@@ -71,15 +74,27 @@ class OpsAirlockMCPServer:
                 os.chmod(keys_dir, 0o700)
             except OSError:
                 pass
-            key_file = keys_dir / f"{safe_user}.key"
+            now_ts = time.time()
+            try:
+                for old_kf in keys_dir.glob("*.key"):
+                    try:
+                        if old_kf.is_file() and (now_ts - old_kf.stat().st_mtime) > 43200:
+                            old_kf.unlink()
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            key_file = keys_dir / f"{safe_user}.{os.getpid()}.key"
             write_secret_file(key_file, raw_key)
-            def _cleanup_key(kp: Path = key_file) -> None:
-                try:
-                    if kp.exists():
-                        kp.unlink()
-                except OSError:
-                    pass
-            atexit.register(_cleanup_key)
+            if not getattr(self, "_ephemeral_key_cleanup_registered", False):
+                def _cleanup_key(kp: Path = key_file) -> None:
+                    try:
+                        if kp.exists():
+                            kp.unlink()
+                    except OSError:
+                        pass
+                atexit.register(_cleanup_key)
+                self._ephemeral_key_cleanup_registered = True
             self._ephemeral_key_file = key_file
             return str(key_file)
         return None
@@ -103,7 +118,7 @@ class OpsAirlockMCPServer:
         key_path = self._resolve_ssh_key_path()
         if key_path:
             cmd.extend(["-i", key_path, "-o", "IdentitiesOnly=yes"])
-        cmd.extend([f"{self.user}:{self.target}@{self.host}", "--", command])
+        cmd.extend(["--", f"{self.user}:{self.target}@{self.host}", command])
         return cmd
 
     def _append_audit_entry(
@@ -139,33 +154,45 @@ class OpsAirlockMCPServer:
         # Pre-execution risk classification & HITL approval / Fail-Closed gate
         hits = classify_command(command)
         critical_hits = [h for h in hits if h["severity"] == "CRITICAL"]
+        if (
+            not self.dry_run
+            and not critical_hits
+            and os.environ.get("OPSAIRLOCK_MCP_BLOCK_SECRET_ACCESS", "1") == "1"
+            and any(h.get("rule_id") == "SECRET_ACCESS" for h in hits)
+        ):
+            critical_hits = [{"rule_id": "SECRET_ACCESS", "severity": "CRITICAL"}]
         rule_ids = [h["rule_id"] for h in hits]
         verdict = "ALLOWED"
         approval_id = ""
 
+        is_local_direct_ssh = (self.transport == "ssh") and (not self.approval_client.is_configured)
         if critical_hits:
-            decision = self.approval_client.request_approval(
-                actor=self.user,
-                channel="AGENT_MCP",
-                command=command,
-                rule_ids=[h["rule_id"] for h in critical_hits],
-                severity="CRITICAL",
-            )
-            verdict = str(decision.get("verdict", "DENIED"))
-            if not decision.get("approved"):
-                duration_ms = int((time.monotonic() - start) * 1000)
-                self._append_audit_entry(
-                    audit_id, command, exit_code=126, duration_ms=duration_ms,
-                    verdict=verdict, rule_ids=rule_ids,
+            if is_local_direct_ssh:
+                # Free-port direct SSH mode (no Router/Slack configured): rely on OS sandbox + Warpgate recording
+                verdict = "ALLOWED_LOCAL_SANDBOX"
+            else:
+                decision = self.approval_client.request_approval(
+                    actor=self.user,
+                    channel="AGENT_MCP",
+                    command=command,
+                    rule_ids=[h["rule_id"] for h in critical_hits],
+                    severity="CRITICAL",
                 )
-                return {
-                    "audit_id": audit_id,
-                    "exit_code": 126,
-                    "verdict": verdict,
-                    "stdout": "",
-                    "stderr": decision.get("reason", "Blocked by OpsAirlock guardrail."),
-                }
-            approval_id = str(decision.get("request_id", "") or "")
+                verdict = str(decision.get("verdict", "DENIED"))
+                if not decision.get("approved"):
+                    duration_ms = int((time.monotonic() - start) * 1000)
+                    self._append_audit_entry(
+                        audit_id, command, exit_code=126, duration_ms=duration_ms,
+                        verdict=verdict, rule_ids=rule_ids,
+                    )
+                    return {
+                        "audit_id": audit_id,
+                        "exit_code": 126,
+                        "verdict": verdict,
+                        "stdout": "",
+                        "stderr": decision.get("reason", "Blocked by OpsAirlock guardrail."),
+                    }
+                approval_id = str(decision.get("request_id", "") or "")
 
         transport_used = "dry_run" if self.dry_run else "direct_ssh"
         if self.dry_run:
@@ -178,6 +205,35 @@ class OpsAirlockMCPServer:
             if approval_id:
                 exec_kwargs["approval_id"] = approval_id
             r_res = self.approval_client.execute_via_router(**exec_kwargs)
+            if not approval_id and r_res.get("approval_required"):
+                policy_rules = [str(r) for r in (r_res.get("rule_ids") or ["POLICY_REQUIRED"])]
+                for pr in policy_rules:
+                    if pr not in rule_ids:
+                        rule_ids.append(pr)
+                decision = self.approval_client.request_approval(
+                    actor=self.user,
+                    channel="AGENT_MCP",
+                    command=command,
+                    rule_ids=policy_rules,
+                    severity="CRITICAL",
+                )
+                verdict = str(decision.get("verdict", "DENIED"))
+                if not decision.get("approved"):
+                    duration_ms = int((time.monotonic() - start) * 1000)
+                    self._append_audit_entry(
+                        audit_id, command, exit_code=126, duration_ms=duration_ms,
+                        verdict=verdict, rule_ids=rule_ids,
+                    )
+                    return {
+                        "audit_id": audit_id,
+                        "exit_code": 126,
+                        "verdict": verdict,
+                        "stdout": "",
+                        "stderr": decision.get("reason", "Blocked by OpsAirlock daemon policy guardrail."),
+                    }
+                approval_id = str(decision.get("request_id", "") or "")
+                exec_kwargs["approval_id"] = approval_id
+                r_res = self.approval_client.execute_via_router(**exec_kwargs)
             stdout = str(r_res.get("stdout", ""))
             stderr = str(r_res.get("stderr", ""))
             exit_code = int(r_res.get("exit_code", 1))
@@ -216,9 +272,22 @@ class OpsAirlockMCPServer:
         }
 
     def handle_request(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not isinstance(request, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: expected JSON object."},
+            }
         req_id = request.get("id")
         method = request.get("method", "")
-        params = request.get("params") or {}
+        raw_params = request.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected JSON object."},
+            }
+        params = raw_params or {}
 
         if method == "notifications/initialized":
             return None
@@ -278,7 +347,14 @@ class OpsAirlockMCPServer:
 
         if method == "tools/call":
             tool_name = params.get("name")
-            args = params.get("arguments") or {}
+            raw_args = params.get("arguments")
+            if raw_args is not None and not isinstance(raw_args, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid arguments: expected JSON object."},
+                }
+            args = raw_args or {}
             if tool_name == "airlock_status":
                 status_payload = {
                     "host": self.host,

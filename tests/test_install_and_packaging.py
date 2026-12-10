@@ -2,6 +2,7 @@ import io
 import os
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -14,8 +15,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.5.3"', pyproject)
-        self.assertIn('dependencies = []', pyproject)
+        self.assertIn('version = "0.5.24"', pyproject)
+        self.assertIn('dependencies = ["PyYAML>=6.0"]', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
         self.assertTrue((root / "install.sh").exists())
@@ -29,8 +30,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
                 with redirect_stdout(buf):
                     rc = main([
                         "install",
-                        "--host", "bastion.demo.local",
-                        "--proxy", "caddy",
+                        "--proxy", "router",
                         "--channel", "slack",
                         "--token", "oar_preissued_tok",
                         "--non-interactive",
@@ -87,8 +87,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.5.3")
-        self.assertEqual(sj["packages"][0]["version"], "0.5.3")
+        self.assertEqual(sj["version"], "0.5.24")
+        self.assertEqual(sj["packages"][0]["version"], "0.5.24")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -452,7 +452,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
             os.environ["OPSAIRLOCK_HOME"] = tmp
             try:
                 self.assertEqual(cli_main(["install", "--skip-connect", "--dry-run"]), 0)
-                self.assertEqual(cli_main(["grant", "agent", "--name", "r1", "--ttl", "1h", "--dry-run"]), 0)
+                with unittest.mock.patch.dict(os.environ, {"OPSAIRLOCK_SLACK_DISPATCH": "1"}):
+                    self.assertEqual(cli_main(["grant", "agent", "--name", "r1", "--ttl", "1h", "--dry-run"]), 0)
                 buf = io.StringIO()
                 with redirect_stdout(buf):
                     rc = cli_main(["revoke", "--all", "--dry-run"])

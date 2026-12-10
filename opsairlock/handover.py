@@ -5,7 +5,15 @@ from __future__ import annotations
 import json
 from typing import Optional
 
+import re
+
 from . import PRODUCT_NAME, PRODUCT_URL, __version__
+
+
+def _sanitize_note(note: str) -> str:
+    """Strip newlines and control characters from --note to prevent handover card injection."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(note or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()[:200]
 
 
 def render_human_handover(
@@ -20,7 +28,8 @@ def render_human_handover(
 ) -> str:
     web_ssh_url = f"{base_url.rstrip('/')}/@warpgate"
     scope = f"{profile} ({workdir})" if workdir else profile
-    purpose = f"\nPurpose      : {note}" if note else ""
+    clean_note = _sanitize_note(note)
+    purpose = f"\nPurpose      : {clean_note}" if clean_note else ""
     return f"""============================================================
   {PRODUCT_NAME} — Temporary Contractor Access Pass (Web SSH)
 ============================================================
@@ -86,18 +95,23 @@ def render_agent_handover(
             f"Option 2 — MCP Server Config (Claude Desktop / Cursor / .mcp.json):\n{mcp_block}"
         )
     scope = f"{profile} ({workdir})" if workdir else profile
-    purpose = f"\nPurpose      : {note}" if note else ""
+    clean_note = _sanitize_note(note)
+    purpose = f"\nPurpose      : {clean_note}" if clean_note else ""
+    password_line = f"\nPassword     : {password}" if (not is_router_mode and password) else ""
+    if direct_transport and not (router_url and router_token):
+        notice_line = "Notice: Free-port direct SSH mode (no Slack HITL Router); OS sandbox and Warpgate session recording are active."
+    else:
+        notice_line = "Notice: High-risk commands trigger human approval (or fail closed) and all actions are audited."
     return f"""============================================================
   {PRODUCT_NAME} — Temporary AI Agent Access Pass
 ============================================================
-Username     : {username}
-Password     : {password}
+Username     : {username}{password_line}
 Target Host  : {target}
 Sandbox      : {scope}
 Auto-Expires : {expires_at} (UTC){purpose}
 
 {options_section}
 
-Notice: High-risk commands trigger human approval (or fail closed) and all actions are audited.
+{notice_line}
 Secured by {PRODUCT_NAME} ({PRODUCT_URL})
 ============================================================"""

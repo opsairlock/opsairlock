@@ -12,7 +12,27 @@ import threading
 from typing import Dict, Optional, Tuple
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
+MAX_WS_FRAME_BYTES = 1 * 1024 * 1024
+
+
+def _xor_mask(data: bytes, mask_key: bytes) -> bytes:
+    """Fast zero-dependency RFC 6455 payload masking using chunked big-int XOR."""
+    n = len(data)
+    if n == 0:
+        return b""
+    out = bytearray(n)
+    chunk_size = 65536  # Multiple of 4 so mask alignment stays constant across chunks
+    full_mask_int = int.from_bytes(mask_key * (chunk_size // 4), "big")
+    for offset in range(0, n, chunk_size):
+        chunk = data[offset : offset + chunk_size]
+        clen = len(chunk)
+        if clen == chunk_size:
+            mask_int = full_mask_int
+        else:
+            reps = (clen + 3) // 4
+            mask_int = int.from_bytes((mask_key * reps)[:clen], "big")
+        out[offset : offset + clen] = (int.from_bytes(chunk, "big") ^ mask_int).to_bytes(clen, "big")
+    return bytes(out)
 
 
 def compute_ws_accept(sec_websocket_key: str) -> str:
@@ -53,7 +73,7 @@ def read_ws_frame(sock: socket.socket) -> Optional[Tuple[int, bytes, bool]]:
         length = struct.unpack("!Q", ext)[0]
 
     if length > MAX_WS_FRAME_BYTES:
-        raise ValueError(f"WebSocket frame exceeds limit ({length} > {MAX_WS_FRAME_BYTES})")
+        raise ValueError('WebSocket frame too large')
     mask_key = _recv_exact(sock, 4) if masked else None
     if masked and not mask_key:
         return None
@@ -63,7 +83,7 @@ def read_ws_frame(sock: socket.socket) -> Optional[Tuple[int, bytes, bool]]:
         return None
 
     if mask_key:
-        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        payload = _xor_mask(payload, mask_key)
     return opcode, payload, fin
 
 
@@ -92,7 +112,7 @@ def write_ws_frame(
     if mask:
         mask_key = os.urandom(4)
         header.extend(mask_key)
-        masked_payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        masked_payload = _xor_mask(payload, mask_key)
         sock.sendall(bytes(header) + masked_payload)
     else:
         sock.sendall(bytes(header) + payload)
@@ -104,38 +124,65 @@ def relay_ws_pair(
     mask_to_a: bool = False,
     mask_to_b: bool = False,
     idle_timeout: float = 1800.0,
+    frame_io_timeout: float = 15.0,
+    max_duration_deadline: Optional[float] = None,
 ) -> None:
-    """Bidirectionally forward RFC 6455 frames between two upgraded WebSocket sockets."""
+    """Bidirectionally forward RFC 6455 frames using a single-threaded select loop (SSLSocket-safe).
+
+    Decouples per-frame socket I/O timeout (`frame_io_timeout`) from idle session timeout
+    (`idle_timeout`) so a slowloris partial frame or stalled reader cannot pin a worker thread
+    and semaphore slot for 30 minutes.
+    """
+    import select
+    import time as _time
+
+    io_timeout = max(0.5, min(float(frame_io_timeout), float(idle_timeout)))
     for _s in (sock_a, sock_b):
         try:
-            _s.settimeout(idle_timeout)
+            _s.settimeout(io_timeout)
         except OSError:
             pass
 
-    def _pump(src: socket.socket, dst: socket.socket, mask_dst: bool) -> None:
-        try:
-            while True:
+    deadline = _time.monotonic() + idle_timeout
+    peers = {sock_a: (sock_b, mask_to_b), sock_b: (sock_a, mask_to_a)}
+    try:
+        while True:
+            now_mono = _time.monotonic()
+            eff_deadline = min(deadline, max_duration_deadline) if max_duration_deadline is not None else deadline
+            if now_mono >= eff_deadline:
+                break
+            ready = [s for s in (sock_a, sock_b) if hasattr(s, "pending") and s.pending() > 0]
+            if not ready:
+                remaining = eff_deadline - now_mono
+                if remaining <= 0:
+                    break
+                rlist, _, _ = select.select([sock_a, sock_b], [], [], min(remaining, 30.0))
+                if not rlist:
+                    continue
+                ready = rlist
+            closed = False
+            for src in ready:
+                dst, mask_dst = peers[src]
                 frame = read_ws_frame(src)
                 if frame is None:
+                    closed = True
                     break
                 opcode, payload, fin = frame
                 write_ws_frame(dst, opcode, payload, mask=mask_dst, fin=fin)
+                deadline = _time.monotonic() + idle_timeout
                 if opcode == 0x8:  # CLOSE
+                    closed = True
                     break
-        except (OSError, ValueError):
-            pass
-        finally:
+            if closed:
+                break
+    except (OSError, ValueError):
+        pass
+    finally:
+        for _s in (sock_a, sock_b):
             try:
-                dst.shutdown(socket.SHUT_RDWR)
-            except OSError:
+                _s.shutdown(socket.SHUT_RDWR)
+            except (OSError, ValueError):
                 pass
-
-    t1 = threading.Thread(target=_pump, args=(sock_a, sock_b, mask_to_b), daemon=True)
-    t2 = threading.Thread(target=_pump, args=(sock_b, sock_a, mask_to_a), daemon=True)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
 
 
 def client_ws_handshake(
@@ -154,14 +201,14 @@ def client_ws_handshake(
         f"Sec-WebSocket-Key: {ws_key}",
         "Sec-WebSocket-Version: 13",
     ]
-    if any(ch in path for ch in ("\r", "\n")) or any(ch in host_header for ch in ("\r", "\n")):
+    if any(ch in path or ch in host_header for ch in ("\r", "\n")):
         raise ValueError("CRLF injection blocked in WebSocket handshake.")
     if extra_headers:
         for k, v in extra_headers.items():
             ks, vs = str(k), str(v)
             if any(ch in ks or ch in vs for ch in ("\r", "\n")):
                 continue
-            if ks.lower() not in ("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version", "content-length"):
+            if ks.lower() not in ("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "content-length"):
                 lines.append(f"{ks}: {vs}")
     req_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
     sock.sendall(req_bytes)
@@ -172,6 +219,8 @@ def client_ws_handshake(
         if not chunk:
             break
         raw.extend(chunk)
+    if not raw.endswith(b"\r\n\r\n"):
+        raise ValueError("WebSocket handshake response headers incomplete or exceed 16 KiB limit.")
     head_part = bytes(raw).split(b"\r\n\r\n", 1)[0].decode("utf-8", errors="replace")
     resp_lines = head_part.split("\r\n")
     status_code = int(resp_lines[0].split()[1]) if resp_lines and len(resp_lines[0].split()) >= 2 else 500
@@ -190,3 +239,15 @@ def client_ws_handshake(
         if not got_accept or not hmac.compare_digest(got_accept, expected_accept):
             raise ValueError("Invalid Sec-WebSocket-Accept in WebSocket handshake.")
     return status_code, headers
+
+
+def close_socket_forcefully(sock: socket.socket) -> None:
+    """Force-unblock any thread waiting in recv() via SHUT_RDWR before closing."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass

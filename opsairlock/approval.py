@@ -8,6 +8,7 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
@@ -325,19 +326,16 @@ class ApprovalClient:
         """Revoke minted oat_* agent tokens on the Router during opsairlock revoke."""
         if not self.is_configured:
             return 0
-        try:
-            res = self._request(
-                "POST",
-                "/api/v1/agent-tokens/revoke",
-                payload={"actor": actor, "all": bool(revoke_all)},
-                with_auth=True,
-            )
-            return int(res.get("revoked", 0))
-        except Exception:
-            return 0
+        res = self._request(
+            "POST",
+            "/api/v1/agent-tokens/revoke",
+            payload={"actor": actor, "all": bool(revoke_all)},
+            with_auth=True,
+        )
+        return int(res.get("revoked", 0))
 
-    def mint_agent_token(self, actor: str, expires_at: str) -> Optional[str]:
-        """Mint a least-privilege agent-scoped token (oat_*) so AI agents never receive the admin router token."""
+    def mint_agent_token_details(self, actor: str, expires_at: str) -> Optional[Dict[str, Any]]:
+        """Mint a least-privilege agent-scoped token (oat_*) and return Router's authoritative expires_at."""
         if not self.is_configured:
             return None
         try:
@@ -348,9 +346,20 @@ class ApprovalClient:
                 with_auth=True,
             )
             tok = str(res.get("agent_token", "")).strip()
-            return tok or None
+            if not tok:
+                return None
+            return {
+                "agent_token": tok,
+                "expires_at": str(res.get("expires_at") or expires_at).strip(),
+                "ttl_clamped": bool(res.get("ttl_clamped", False)),
+            }
         except Exception:
             return None
+
+    def mint_agent_token(self, actor: str, expires_at: str) -> Optional[str]:
+        """Mint a least-privilege agent-scoped token (oat_*) so AI agents never receive the admin router token."""
+        details = self.mint_agent_token_details(actor=actor, expires_at=expires_at)
+        return str(details["agent_token"]) if details else None
 
     def execute_via_router(
         self,
@@ -408,11 +417,16 @@ class ApprovalClient:
                 try:
                     parsed = json.loads(raw_text)
                     if isinstance(parsed, dict) and "exit_code" in parsed:
-                        return {
+                        out: Dict[str, Any] = {
                             "exit_code": int(parsed.get("exit_code", 0)),
                             "stdout": str(parsed.get("stdout", "")),
                             "stderr": str(parsed.get("stderr", "")),
                         }
+                        if parsed.get("approval_required"):
+                            out["approval_required"] = True
+                            if isinstance(parsed.get("rule_ids"), list):
+                                out["rule_ids"] = [str(r) for r in parsed["rule_ids"]]
+                        return out
                 except json.JSONDecodeError:
                     pass
                 return {
