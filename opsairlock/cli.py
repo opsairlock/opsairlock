@@ -48,7 +48,15 @@ from .config import (
     write_runtime_files,
 )
 from .config import render_systemd_daemon_unit, save_env
-from .doctor import render_doctor, run_doctor
+from .doctor import check_sshd_listening, render_doctor, run_doctor
+from .runtime import (
+    RUNTIME_MODES,
+    DaemonManager,
+    get_runtime,
+    maybe_sudo,
+    resolve_loopback_port,
+    resolve_runtime_mode,
+)
 from .sandbox import TEMP_SANDBOX_USER_RE, VALID_PROFILES, apply_sandbox_plan, audit_deploy_compose_risks, build_sandbox_plan, list_os_sandbox_users, sanitize_os_username, teardown_sandbox_user
 from .handover import render_agent_handover, render_human_handover
 from .ttl import utc_now, parse_iso, GrantRegistry, parse_ttl, remove_auto_revoke_cron, schedule_auto_revoke
@@ -80,20 +88,33 @@ def _sync_warpgate_yaml(
     cfg_path = home / "warpgate-data" / "warpgate.yaml"
     if not cfg_path.exists():
         return
+    runtime_mode = resolve_runtime_mode(None, env)
+    proxy_mode = str(env.get("PROXY_MODE", "router")).strip().lower() or "router"
+    listen_port = env.get("LISTEN_PORT", "8888")
+    agent_ssh_port = env.get("AGENT_SSH_PORT", str(DEFAULT_AGENT_SSH_PORT))
+    listen_addr = None
+    ssh_listen_addr = None
+    if runtime_mode == "native":
+        bind_ip = "0.0.0.0" if proxy_mode == "standalone" else "127.0.0.1"
+        listen_addr = f"{bind_ip}:{listen_port}"
+        ssh_bind = "127.0.0.1" if proxy_mode == "router" else "0.0.0.0"
+        ssh_listen_addr = f"{ssh_bind}:{agent_ssh_port}"
     try:
         raw = cfg_path.read_text(encoding="utf-8")
         patched = patch_warpgate_yaml(
             raw,
             external_host=env["EXTERNAL_HOST"],
             external_port=int(env["EXTERNAL_PORT"]),
-            trust_x_forwarded=(env.get("PROXY_MODE") in ("router", "caddy") or env.get("EXTERNAL_HOST", "").endswith(".opsairlock.com")),
+            trust_x_forwarded=(proxy_mode in ("router", "caddy") or env.get("EXTERNAL_HOST", "").endswith(".opsairlock.com")),
             enable_agent_ssh=enable_agent_ssh,
+            listen_addr=listen_addr,
+            ssh_listen_addr=ssh_listen_addr,
         )
         cfg_path.write_text(patched, encoding="utf-8")
     except PermissionError:
         # Container writes warpgate.yaml as UID 1000 mode 600 on some Linux hosts
         subprocess.run(
-            ["sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(home / "warpgate-data")],
+            maybe_sudo(["sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(home / "warpgate-data")]),
             check=False,
         )
         raw = cfg_path.read_text(encoding="utf-8")
@@ -101,21 +122,24 @@ def _sync_warpgate_yaml(
             raw,
             external_host=env["EXTERNAL_HOST"],
             external_port=int(env["EXTERNAL_PORT"]),
-            trust_x_forwarded=(env.get("PROXY_MODE") in ("router", "caddy") or env.get("EXTERNAL_HOST", "").endswith(".opsairlock.com")),
+            trust_x_forwarded=(proxy_mode in ("router", "caddy") or env.get("EXTERNAL_HOST", "").endswith(".opsairlock.com")),
             enable_agent_ssh=enable_agent_ssh,
+            listen_addr=listen_addr,
+            ssh_listen_addr=ssh_listen_addr,
         )
         cfg_path.write_text(patched, encoding="utf-8")
-        subprocess.run(["sudo", "chown", "-R", "1000:1000", str(home / "warpgate-data")], check=False)
-        _ensure_warpgate_tls_cert_readable(home / "warpgate-data")
+        if runtime_mode != "native":
+            subprocess.run(maybe_sudo(["sudo", "chown", "-R", "1000:1000", str(home / "warpgate-data")]), check=False)
+            _ensure_warpgate_tls_cert_readable(home / "warpgate-data")
 
 
 def _ensure_warpgate_tls_cert_readable(data_dir: Path) -> None:
     """Allow non-UID-1000 host users to read Warpgate's public TLS cert while keeping tls.key.pem 0600."""
     if data_dir.exists():
-        subprocess.run(["sudo", "chmod", "755", str(data_dir)], check=False)
+        subprocess.run(maybe_sudo(["sudo", "chmod", "755", str(data_dir)]), check=False)
         cert_file = data_dir / "tls.certificate.pem"
         if cert_file.exists():
-            subprocess.run(["sudo", "chmod", "644", str(cert_file)], check=False)
+            subprocess.run(maybe_sudo(["sudo", "chmod", "644", str(cert_file)]), check=False)
 
 
 def _resolve_opsairlock_bin() -> str:
@@ -127,18 +151,13 @@ def _resolve_opsairlock_bin() -> str:
 
 def _install_systemd_daemon(home: Path, dry_run: bool = False) -> Path:
     unit_text = render_systemd_daemon_unit(opsairlock_bin=_resolve_opsairlock_bin(), home=home)
-    unit_path = home / "opsairlock-daemon.service"
-    unit_path.write_text(unit_text, encoding="utf-8")
-    if not dry_run:
-        user_dir = Path.home() / ".config" / "systemd" / "user"
-        user_dir.mkdir(parents=True, exist_ok=True)
-        target = user_dir / "opsairlock-daemon.service"
-        target.write_text(unit_text, encoding="utf-8")
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-        subprocess.run(["systemctl", "--user", "enable", "opsairlock-daemon.service"], check=False)
-        subprocess.run(["systemctl", "--user", "restart", "opsairlock-daemon.service"], check=False)
-        subprocess.run(["sudo", "loginctl", "enable-linger", detect_current_user()], check=False)
-    return unit_path
+    res = DaemonManager(home).install_and_start(
+        opsairlock_bin=_resolve_opsairlock_bin(),
+        unit_text=unit_text,
+        current_user=detect_current_user(),
+        dry_run=dry_run,
+    )
+    return Path(res["path"])
 
 
 def _resolve_cli_token(args: argparse.Namespace) -> str:
@@ -200,9 +219,13 @@ def _cmd_install(args: argparse.Namespace) -> int:
         env["OPSAIRLOCK_ROUTER_TOKEN"] = resolved_tok
         save_env(env, home=home)
 
-    if not args.dry_run:
-        sudo_chk = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True, check=False)
-        if sudo_chk.returncode != 0:
+    if not args.dry_run and not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        try:
+            sudo_chk = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True, check=False)
+            sudo_ok = sudo_chk.returncode == 0
+        except FileNotFoundError:
+            sudo_ok = False
+        if not sudo_ok:
             print(
                 "[WARNING] Non-interactive 'sudo -n' is not enabled for this user. "
                 "Remote Slack grant/revoke/mcp_exec in the background daemon require scoped passwordless sudo "
@@ -228,17 +251,23 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
             remove_auto_revoke_cron()
         except Exception:
             pass
-        subprocess.run(["systemctl", "--user", "disable", "--now", "opsairlock-daemon.service"], check=False)
-        user_unit = Path.home() / ".config" / "systemd" / "user" / "opsairlock-daemon.service"
-        if user_unit.exists():
-            user_unit.unlink()
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        env_existing = load_env(home)
+        DaemonManager(home).stop()
+        try:
+            get_runtime(env_existing, home).stop()
+        except Exception:
+            pass
+        # Also stop docker compose if a legacy compose file exists
         compose = home / "docker-compose.yml"
-        if compose.exists():
+        if compose.exists() and shutil.which("docker") is not None:
             subprocess.run(["docker", "compose", "-f", str(compose), "down"], check=False)
         wg_data = home / "warpgate-data"
         if wg_data.exists() and not wg_data.is_symlink():
-            subprocess.run(["sudo", "rm", "-rf", str(wg_data)], check=False)
+            try:
+                shutil.rmtree(wg_data)
+            except PermissionError:
+                if shutil.which("sudo") is not None:
+                    subprocess.run(maybe_sudo(["sudo", "rm", "-rf", str(wg_data)]), check=False)
         # Clean up any legacy opsairlock-bastion key lines from host admin ~/.ssh/authorized_keys
         auth_keys = Path.home() / ".ssh" / "authorized_keys"
         if auth_keys.is_file() and not auth_keys.is_symlink():
@@ -282,19 +311,33 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 entered = input(f"Public domain or IP [{default_host}]: ").strip()
                 host = entered or default_host
 
+    runtime_mode = resolve_runtime_mode(getattr(args, "runtime", None), existing_env)
     env_ext_port = int(existing_env["EXTERNAL_PORT"]) if existing_env.get("EXTERNAL_PORT", "").isdigit() else None
     env_listen_port = int(existing_env["LISTEN_PORT"]) if existing_env.get("LISTEN_PORT", "").isdigit() else None
     if proxy_mode == "router":
-        ext_port = args.port or 443
-        listen_port = env_listen_port or 8888
+        ext_port = 443
+        if args.port:
+            listen_port = int(args.port)
+        elif env_listen_port:
+            listen_port = env_listen_port
+        else:
+            listen_port = 8888 if args.dry_run else resolve_loopback_port(8888)
     elif proxy_mode == "caddy":
         ext_port = args.port or env_ext_port or 443
-        listen_port = env_listen_port or 8888
+        if env_listen_port:
+            listen_port = env_listen_port
+        else:
+            listen_port = 8888 if args.dry_run else resolve_loopback_port(8888)
     else:
         ext_port = args.port or env_ext_port or 8080
         listen_port = args.port or env_listen_port or ext_port
     target_name = args.target_name or DEFAULT_TARGET_NAME
-    target_host = args.target_host or local_ip
+    if args.target_host:
+        target_host = args.target_host
+    elif runtime_mode == "native":
+        target_host = "127.0.0.1"
+    else:
+        target_host = local_ip
     ssh_user = args.ssh_user or detect_current_user()
     agent_ssh_port = args.agent_ssh_port or DEFAULT_AGENT_SSH_PORT
 
@@ -304,6 +347,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "EXTERNAL_PORT": str(ext_port),
         "LISTEN_PORT": str(listen_port),
         "PROXY_MODE": proxy_mode,
+        "RUNTIME_MODE": runtime_mode,
         "TARGET_NAME": target_name,
         "TARGET_HOST": target_host,
         "SSH_USER": ssh_user,
@@ -317,30 +361,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     paths = write_runtime_files(env, enable_agent_ssh=False, home=home)
     base_url = build_base_url(env)
+    runtime = get_runtime(env, home)
 
     if not args.dry_run:
+        if runtime_mode == "native":
+            sshd_chk = check_sshd_listening(host="127.0.0.1", port=int(env.get("SSH_PORT", "22")))
+            if sshd_chk["status"] != "GREEN":
+                print(f"[WARNING] {sshd_chk['detail']}", file=sys.stderr)
         data_dir = home / "warpgate-data"
-        subprocess.run(["sudo", "chown", "-R", "1000:1000", str(data_dir)], check=False)
-        cfg_file = data_dir / "warpgate.yaml"
-        if not cfg_file.exists():
-            setup_env = os.environ.copy()
-            setup_env["WARPGATE_ADMIN_PASSWORD"] = env["WARPGATE_ADMIN_PASSWORD"]
-            subprocess.run(
-                [
-                    "docker", "compose", "-f", str(paths["compose"]),
-                    "run", "--rm", "-e", "WARPGATE_ADMIN_PASSWORD", "opsairlock-core",
-                    "unattended-setup", "--data-path", "/data", "--http-port", "8888",
-                ],
-                env=setup_env,
-                check=True,
-            )
+        runtime.setup(env)
         _sync_warpgate_yaml(home, env, enable_agent_ssh=False)
-        subprocess.run(["sudo", "chown", "-R", "1000:1000", str(data_dir)], check=False)
-        _ensure_warpgate_tls_cert_readable(data_dir)
-        subprocess.run(
-            ["docker", "compose", "-f", str(paths["compose"]), "up", "-d", "--force-recreate"],
-            check=True,
-        )
+        if runtime_mode != "native":
+            subprocess.run(maybe_sudo(["sudo", "chown", "-R", "1000:1000", str(data_dir)]), check=False)
+            _ensure_warpgate_tls_cert_readable(data_dir)
+        runtime.start(env, force_recreate=True)
         _wait_until_ready(local_api_base_url(env))
 
         # Security invariant (v0.4.9): NEVER inject bastion pubkey into the host admin's
@@ -348,6 +382,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         # exclusively at grant time and are torn down on revoke/TTL expiry.
 
     print(f"=== {PRODUCT_NAME} v{__version__} Initialized ===")
+    print(f"Runtime       : {runtime_mode}")
     if proxy_mode == "router":
         print(f"Mode          : router (zero public ports — loopback 127.0.0.1:{listen_port}, outbound HTTPS)")
     else:
@@ -508,13 +543,11 @@ def _cmd_grant(args: argparse.Namespace) -> int:
                 apply_sandbox_plan(sandbox_plan, bastion_pubkey=None)
                 os_provisioned = True
             else:
+                runtime = get_runtime(env, home)
                 if mode == "agent" and env.get("PROXY_MODE", "router") != "router":
-                    paths = write_runtime_files(env, enable_agent_ssh=True, home=home)
+                    write_runtime_files(env, enable_agent_ssh=True, home=home)
                     _sync_warpgate_yaml(home, env, enable_agent_ssh=True)
-                    subprocess.run(
-                        ["docker", "compose", "-f", str(paths["compose"]), "up", "-d", "--force-recreate"],
-                        check=True,
-                    )
+                    runtime.start(env, force_recreate=True)
                     _wait_until_ready(local_api_base_url(env))
                 wg_client = WarpgateClient(
                     base_url=local_api_base_url(env),
@@ -526,10 +559,7 @@ def _cmd_grant(args: argparse.Namespace) -> int:
                     wg_client.enable_ssh_auto_accept()
                 except Exception:
                     pass
-                key_proc = subprocess.run(
-                    ["docker", "exec", "opsairlock-core", "warpgate", "--config", "/data/warpgate.yaml", "client-keys"],
-                    capture_output=True, text=True, check=False,
-                )
+                key_proc = runtime.get_client_keys(env)
                 bastion_pub = next((ln for ln in key_proc.stdout.splitlines() if ln.startswith("ssh-ed25519 ")), None)
                 if not bastion_pub:
                     raise RuntimeError(
@@ -772,10 +802,12 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
         if args.dry_run:
             print("[dry-run] Would update runtime files and close Agent SSH port if no active Agent grants remain.")
         else:
-            paths = write_runtime_files(env, enable_agent_ssh=False, home=home)
+            write_runtime_files(env, enable_agent_ssh=False, home=home)
             _sync_warpgate_yaml(home, env, enable_agent_ssh=False)
-            if paths["compose"].exists():
-                subprocess.run(["docker", "compose", "-f", str(paths["compose"]), "up", "-d"], check=False)
+            try:
+                get_runtime(env, home).start(env, force_recreate=(resolve_runtime_mode(None, env) == "native"))
+            except Exception:
+                pass
             print("No active Agent grants remain; Agent SSH port closed.")
 
     print("")
@@ -947,14 +979,13 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         env["EXTERNAL_HOST"] = f"{raw_sub}.opsairlock.com"
         env["EXTERNAL_PORT"] = "443"
         _sync_warpgate_yaml(home, env, enable_agent_ssh=False)
-        compose = home / "docker-compose.yml"
-        if compose.exists():
-            subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d", "--force-recreate"], check=False)
+        try:
+            get_runtime(env, home).start(env, force_recreate=True)
             _wait_until_ready(local_api_base_url(env))
+        except Exception:
+            pass
     save_env(env, home=home)
-    user_unit = Path.home() / ".config" / "systemd" / "user" / "opsairlock-daemon.service"
-    if user_unit.exists():
-        subprocess.run(["systemctl", "--user", "restart", "opsairlock-daemon.service"], check=False)
+    DaemonManager(home).restart(_resolve_opsairlock_bin())
     who = paired.get("channel_user") or args.channel
     print(f"Connected to {args.channel} ({who}) via {router_url}. High-risk commands will now ping your phone.")
     return 0
@@ -1000,6 +1031,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
     print(f"=== {PRODUCT_NAME} v{__version__} Status ===")
     print(f"Initialized   : {'Yes' if env else 'No'}")
     if env:
+        rt_status = get_runtime(env, home).status()
+        dm_status = DaemonManager(home).status()
+        print(f"Runtime Mode  : {rt_status.get('runtime')}")
+        print(f"Warpgate      : {rt_status.get('detail')}")
+        print(f"Daemon        : {dm_status.get('detail')}")
         print(f"Public URL    : {build_base_url(env)}/@warpgate")
         print(f"Local API     : {local_api_base_url(env)}")
         print(f"Proxy Mode    : {env.get('PROXY_MODE')}")
@@ -1025,6 +1061,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--host", help="Public domain or IP")
     p_inst.add_argument("--port", type=int, help="External HTTPS port")
     p_inst.add_argument("--proxy", choices=["router", "caddy", "standalone"], help="Reverse proxy mode")
+    p_inst.add_argument("--runtime", choices=list(RUNTIME_MODES), default=None, help="Warpgate runtime backend (default: docker; use native for Docker-free VPS/Kaggle/Colab)")
     p_inst.add_argument("--target-name", default=DEFAULT_TARGET_NAME)
     p_inst.add_argument("--target-host", help="Host private IP reachable from Docker container")
     p_inst.add_argument("--ssh-user", help="Fallback host SSH username")
@@ -1047,6 +1084,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--host", help="Public domain or IP")
     p_init.add_argument("--port", type=int, help="External HTTPS port")
     p_init.add_argument("--proxy", choices=["router", "caddy", "standalone"], help="Reverse proxy mode")
+    p_init.add_argument("--runtime", choices=list(RUNTIME_MODES), default=None, help="Warpgate runtime backend (default: docker; use native for Docker-free VPS/Kaggle/Colab)")
     p_init.add_argument("--target-name", default=DEFAULT_TARGET_NAME)
     p_init.add_argument("--target-host", help="Host private IP reachable from Docker container")
     p_init.add_argument("--ssh-user", help="Host SSH login username (defaults to current OS user)")

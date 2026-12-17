@@ -943,7 +943,8 @@ class TestSecurityHardeningV040(unittest.TestCase):
         self.assertIn("ssh -L 8888:127.0.0.1:8888", term)
 
         # 6. cli.py passes WARPGATE_ADMIN_PASSWORD via -e env (not CLI arg) to unattended-setup
-        cli_src = (Path(__file__).resolve().parent.parent / "opsairlock" / "cli.py").read_text(encoding="utf-8")
+        _pkg = Path(__file__).resolve().parent.parent / "opsairlock"
+        cli_src = (_pkg / "cli.py").read_text(encoding="utf-8") + "\n" + (_pkg / "runtime.py").read_text(encoding="utf-8")
         self.assertIn('"-e", "WARPGATE_ADMIN_PASSWORD"', cli_src)
         self.assertIn("remove_auto_revoke_cron()", cli_src)
 

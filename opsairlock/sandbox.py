@@ -220,7 +220,8 @@ def apply_sandbox_plan(
                 "expire_date": plan.get("expire_date"),
                 "bastion_pubkey": bastion_pubkey,
             }
-            cmd = ["sudo", "-n", helper_path, "provision"]
+            from .runtime import maybe_sudo
+            cmd = maybe_sudo(["sudo", "-n", helper_path, "provision"])
             res = subprocess.run(cmd, input=json.dumps(payload), capture_output=True, text=True, check=False)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or "").strip()
@@ -231,7 +232,8 @@ def apply_sandbox_plan(
                 f"Refusing {plan.get('profile')!r} sandbox provisioning without root-owned {PRIV_HELPER_PATH} "
                 "(fail-closed; run install.sh to install opsairlock-priv-helper)."
             )
-    run = runner or (lambda cmd, input_text=None: subprocess.run(cmd, input=input_text, text=True, check=False))
+    from .runtime import maybe_sudo
+    run = runner or (lambda cmd, input_text=None: subprocess.run(maybe_sudo(cmd), input=input_text, text=True, check=False))
     executed: List[List[str]] = []
 
     is_deploy = plan.get("profile") == "deploy"
@@ -499,7 +501,8 @@ def list_os_sandbox_users(passwd_path: str = "/etc/passwd") -> List[str]:
 def teardown_sandbox_user(os_user: str, runner=None) -> List[List[str]]:
     """Lock temporary OS user, SIGKILL lingering processes, remove sudoers, and force-delete account + home."""
     import subprocess
-    run = runner or (lambda cmd: subprocess.run(cmd, text=True, check=False))
+    from .runtime import maybe_sudo
+    run = runner or (lambda cmd: subprocess.run(maybe_sudo(cmd), text=True, check=False))
     raw_user = str(os_user or "").strip()
     if not TEMP_SANDBOX_USER_RE.fullmatch(raw_user):
         raise ValueError(
@@ -509,7 +512,7 @@ def teardown_sandbox_user(os_user: str, runner=None) -> List[List[str]]:
     if runner is None:
         helper_path = _resolve_priv_helper()
         if helper_path:
-            cmd = ["sudo", "-n", helper_path, "teardown", safe_user]
+            cmd = maybe_sudo(["sudo", "-n", helper_path, "teardown", safe_user])
             res = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or "").strip()

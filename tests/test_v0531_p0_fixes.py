@@ -1,4 +1,4 @@
-"""Regression tests for OpsAirlock client v0.5.31 P0 security & logic fixes."""
+"""Regression tests for OpsAirlock client v0.6.0 P0 security & logic fixes."""
 
 import importlib.machinery
 import importlib.util
@@ -28,7 +28,7 @@ def _load_priv_helper():
 
 class TestV0531P0Fixes(unittest.TestCase):
     def test_version_alignment(self):
-        self.assertEqual(__version__, "0.5.31")
+        self.assertEqual(__version__, "0.6.0")
 
     def test_revoke_dry_run_is_strictly_read_only(self):
         with tempfile.TemporaryDirectory() as td:

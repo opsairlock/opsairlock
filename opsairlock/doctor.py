@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 from pathlib import Path
@@ -167,6 +168,49 @@ def check_backup_cron(cron_text: Optional[str] = None) -> Dict[str, str]:
     }
 
 
+
+
+def check_sshd_listening(
+    ss_output: Optional[str] = None,
+    host: str = "127.0.0.1",
+    port: int = 22,
+    tcp_probe: Optional[Callable[[str, int], bool]] = None,
+) -> Dict[str, str]:
+    """Verify local sshd is listening on port 22 (required for native Warpgate loopback SSH)."""
+    if ss_output is not None:
+        if re.search(rf"(0\.0\.0\.0|127\.0\.0\.1|\*|\[::\]|::1?):{port}\b", ss_output):
+            return {
+                "id": "SSHD_LISTENING",
+                "status": "GREEN",
+                "detail": f"Local SSH daemon is listening on port {port}.",
+            }
+        return {
+            "id": "SSHD_LISTENING",
+            "status": "YELLOW",
+            "detail": f"No SSH daemon detected on port {port}. Start sshd (e.g. 'service ssh start' or '/usr/sbin/sshd') before granting SSH passes.",
+        }
+
+    def _default_probe(h: str, p: int) -> bool:
+        try:
+            with socket.create_connection((h, p), timeout=1.5):
+                return True
+        except OSError:
+            return False
+
+    probe = tcp_probe or _default_probe
+    if probe(host, port):
+        return {
+            "id": "SSHD_LISTENING",
+            "status": "GREEN",
+            "detail": f"Local SSH daemon is reachable at {host}:{port}.",
+        }
+    return {
+        "id": "SSHD_LISTENING",
+        "status": "YELLOW",
+        "detail": f"Local SSH daemon is not reachable at {host}:{port}. Start sshd (e.g. 'service ssh start' or '/usr/sbin/sshd') before granting SSH passes.",
+    }
+
+
 def run_doctor(
     home: Optional[Path] = None,
     sshd_text: Optional[str] = None,
@@ -176,6 +220,7 @@ def run_doctor(
 ) -> Dict[str, Any]:
     checks = [
         check_sshd_config(sshd_text=sshd_text),
+        check_sshd_listening(ss_output=ss_output),
         check_firewall(runner=runner),
         check_exposed_db_ports(ss_output=ss_output),
         check_env_perms(home=home),

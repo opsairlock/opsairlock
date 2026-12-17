@@ -15,7 +15,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "opsairlock"', pyproject)
-        self.assertIn('version = "0.5.31"', pyproject)
+        self.assertIn('version = "0.6.0"', pyproject)
         self.assertIn('dependencies = ["PyYAML>=6.0"]', pyproject)
         self.assertIn('opsairlock = "opsairlock.cli:main"', pyproject)
         self.assertIn('opsairlock-mcp = "opsairlock.mcp_server:main"', pyproject)
@@ -88,8 +88,8 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
         self.assertLessEqual(len(sj["description"]), 100)
-        self.assertEqual(sj["version"], "0.5.31")
-        self.assertEqual(sj["packages"][0]["version"], "0.5.31")
+        self.assertEqual(sj["version"], "0.6.0")
+        self.assertEqual(sj["packages"][0]["version"], "0.6.0")
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("mcp-name: io.github.opsairlock/opsairlock-mcp", readme)
 
@@ -199,7 +199,7 @@ class TestInstallPackagingAndRealSandbox(unittest.TestCase):
 
     def test_install_and_connect_always_restart_systemd_daemon(self):
         root = Path(__file__).resolve().parent.parent
-        cli_src = (root / "opsairlock" / "cli.py").read_text(encoding="utf-8")
+        cli_src = (root / "opsairlock" / "cli.py").read_text(encoding="utf-8") + "\n" + (root / "opsairlock" / "runtime.py").read_text(encoding="utf-8")
         self.assertNotIn('"enable", "--now"', cli_src)
         self.assertGreaterEqual(cli_src.count('"restart", "opsairlock-daemon.service"'), 2)
 

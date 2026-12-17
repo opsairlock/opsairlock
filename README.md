@@ -19,7 +19,7 @@ OpsAirlock supports two cleanly decoupled operating modes:
 
 ## 1. Installation Options
 
-Prerequisites: Linux server (Ubuntu 20.04+ / Debian 11+ recommended), Python 3.9+, Docker.
+Prerequisites: Linux server or container (Ubuntu 20.04+ / Debian 11+ / Kaggle / Colab / RunPod), Python 3.9+, Docker (optional — use `--runtime native` for Docker-free / systemd-free hosts).
 
 ### Option A: Install via `pip`
 ```bash
@@ -56,6 +56,24 @@ What it does:
 4. Close SSH and manage everything from Slack via `/airlock` (`Grant Human`, `Grant AI Agent`, `Audit Report`, `Doctor`, `Revoke All`).
 
 To re-pair later without reinstalling, run `opsairlock connect`.
+
+### Docker-Free / systemd-Free Native Mode (`--runtime native`)
+
+On Linux VPS hosts without Docker, or container platforms without Docker/systemd (Kaggle, Google Colab, RunPod), pass `--runtime native`:
+
+```bash
+# Default Docker mode remains unchanged; opt into native single-binary Warpgate explicitly
+opsairlock install --runtime native
+
+# Optionally pin the local loopback port (auto-avoids occupied 8888 via 18888+ if omitted)
+opsairlock install --runtime native --port 18888
+```
+
+What `--runtime native` does:
+- Downloads the pinned `warp-tech/warpgate` (`v0.30.0`) binary for `x86_64` or `arm64` with strict SHA-256 verification to `~/.opsairlock/bin/warpgate`.
+- Passes `--config ~/.opsairlock/warpgate-data/warpgate.yaml` explicitly, connects to local `sshd` at `127.0.0.1:22`, and warns if `sshd` is not listening.
+- Automatically falls back from `systemd --user` to detached PID-managed background processes (`~/.opsairlock/run/{warpgate,daemon}.pid` and `.log`) when systemd is unavailable.
+
 
 ## 3. Mode 2: Free-Port Local CLI Mode (No Router / No Slack)
 

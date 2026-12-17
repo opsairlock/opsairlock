@@ -215,6 +215,8 @@ def patch_warpgate_yaml(
     external_port: int,
     trust_x_forwarded: bool = False,
     enable_agent_ssh: Optional[bool] = None,
+    listen_addr: Optional[str] = None,
+    ssh_listen_addr: Optional[str] = None,
 ) -> str:
     """Deterministically patch warpgate.yaml fields verified against Warpgate 0.30.0."""
     lines = yaml_text.splitlines()
@@ -230,8 +232,12 @@ def patch_warpgate_yaml(
             out.append(f"  external_port: {external_port}")
         elif section == "http" and line.startswith("  external_host:"):
             out.append(f"  external_host: {external_host}")
+        elif section == "http" and listen_addr and line.startswith("  listen:"):
+            out.append(f"  listen: {listen_addr}")
         elif section == "http" and trust_x_forwarded and line.startswith("  trust_x_forwarded_headers:"):
             out.append("  trust_x_forwarded_headers: true")
+        elif section == "ssh" and ssh_listen_addr and line.startswith("  listen:"):
+            out.append(f"  listen: {ssh_listen_addr}")
         elif section == "ssh" and enable_agent_ssh is not None and line.startswith("  enable:"):
             out.append(f"  enable: {'true' if enable_agent_ssh else 'false'}")
         elif section == "ssh" and line.startswith("  host_key_verification:"):
@@ -331,16 +337,23 @@ def write_runtime_files(
     wg_env_path = base / ".env.warpgate"
     wg_key = env.get("WARPGATE_ENCRYPTION_KEY", "")
     write_secret_file(wg_env_path, f"WARPGATE_ENCRYPTION_KEY={wg_key}\n")
+    paths: Dict[str, Path] = {"env": env_path}
+    runtime_mode = str(env.get("RUNTIME_MODE", "docker")).strip().lower() or "docker"
     compose_path = base / "docker-compose.yml"
-    compose_path.write_text(
-        render_docker_compose(env, enable_agent_ssh=enable_agent_ssh),
-        encoding="utf-8",
-    )
-    paths: Dict[str, Path] = {"env": env_path, "compose": compose_path}
+    if runtime_mode != "native":
+        compose_path.write_text(
+            render_docker_compose(env, enable_agent_ssh=enable_agent_ssh),
+            encoding="utf-8",
+        )
+        paths["compose"] = compose_path
     if env.get("PROXY_MODE") == "caddy":
         caddy_path = base / "Caddyfile.airlock"
+        listen_port = env.get("LISTEN_PORT", "8888")
         caddy_path.write_text(
-            render_caddy_snippet(env.get("EXTERNAL_HOST", "bastion.example.com")),
+            render_caddy_snippet(
+                env.get("EXTERNAL_HOST", "bastion.example.com"),
+                upstream=f"127.0.0.1:{listen_port}",
+            ),
             encoding="utf-8",
         )
         paths["caddy"] = caddy_path
