@@ -71,7 +71,7 @@ opsairlock install --runtime native --port 18888
 
 What `--runtime native` does:
 - Downloads the pinned `warp-tech/warpgate` (`v0.30.0`) binary for `x86_64` or `arm64` with strict SHA-256 verification to `~/.opsairlock/bin/warpgate`.
-- Passes `--config ~/.opsairlock/warpgate-data/warpgate.yaml` explicitly, connects to local `sshd` at `127.0.0.1:22`, and warns if `sshd` is not listening.
+- Passes `--config ~/.opsairlock/warpgate-data/warpgate.yaml` explicitly and connects to `127.0.0.1:22`. In root container environments (Kaggle/Colab/RunPod) where `127.0.0.1:22` is not listening, automatically launches an isolated loopback-only `sshd` (`127.0.0.1:22`, key-only, `PasswordAuthentication=no`) managed via `~/.opsairlock/run/sshd.pid` without modifying `/etc/ssh/sshd_config`.
 - Automatically falls back from `systemd --user` to detached PID-managed background processes (`~/.opsairlock/run/{warpgate,daemon}.pid` and `.log`) when systemd is unavailable.
 
 

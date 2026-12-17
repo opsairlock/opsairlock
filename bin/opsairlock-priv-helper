@@ -485,6 +485,7 @@ def handle_provision(
     cmds: List[List[str]] = [
         ["/usr/sbin/groupadd", "-f", SANDBOX_GROUP],
         ["/usr/sbin/useradd", "-m", "-s", "/bin/bash", os_user],
+        ["/usr/sbin/usermod", "-p", "*", os_user],
         ["/usr/sbin/usermod", "-aG", SANDBOX_GROUP, os_user],
     ]
     if profile == "readonly" and allow_logs:

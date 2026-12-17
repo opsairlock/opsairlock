@@ -121,6 +121,7 @@ def build_sandbox_plan(
     if profile == "readonly":
         # Non-root user with zero sudo; adm group is strictly opt-in (allow_logs=True)
         commands.append(["sudo", "useradd", "-m", "-s", "/bin/bash", os_user])
+        commands.append(["sudo", "usermod", "-p", "*", os_user])
         commands.append(["sudo", "usermod", "-aG", SANDBOX_GROUP, os_user])
         if allow_logs:
             commands.append(["sudo", "usermod", "-aG", "adm", os_user])
@@ -129,6 +130,7 @@ def build_sandbox_plan(
             raise ValueError(f"Profile '{profile}' requires --workdir <absolute_path>.")
         resolved_workdir = validate_workdir(workdir)
         commands.append(["sudo", "useradd", "-m", "-s", "/bin/bash", os_user])
+        commands.append(["sudo", "usermod", "-p", "*", os_user])
         commands.append(["sudo", "usermod", "-aG", SANDBOX_GROUP, os_user])
         commands.append(["sudo", "mkdir", "-p", resolved_workdir])
         # Non-destructive POSIX ACLs (-P prevents following symlinks) so host ownership is never overwritten
@@ -143,6 +145,7 @@ def build_sandbox_plan(
         writable_sub = f"{resolved_workdir.rstrip('/')}/workspace"
         compose_path = f"{resolved_workdir.rstrip('/')}/docker-compose.yml"
         commands.append(["sudo", "useradd", "-m", "-s", "/bin/bash", os_user])
+        commands.append(["sudo", "usermod", "-p", "*", os_user])
         commands.append(["sudo", "usermod", "-aG", SANDBOX_GROUP, os_user])
         commands.append(["sudo", "mkdir", "-p", resolved_workdir, writable_sub])
         commands.append(["sudo", "chown", "-h", "root:root", resolved_workdir])

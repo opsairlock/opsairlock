@@ -607,3 +607,101 @@ class DaemonManager:
                 "detail": f"background daemon running (pid {pid}, log {self.proc_manager.log_file})",
             }
         return {"manager": "none", "running": False, "pid": None, "detail": "daemon not running"}
+
+
+class LoopbackSshdManager:
+    """Auto-start a loopback-only (127.0.0.1) sshd in root container environments (Kaggle/Colab/RunPod)
+    when no host sshd is listening, without modifying /etc/ssh/sshd_config or touching host sshd."""
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.proc_manager = PidProcessManager(home, "sshd", "sshd")
+
+    @staticmethod
+    def _tcp_listening(host: str, port: int) -> bool:
+        try:
+            with socket.create_connection((host, port), timeout=1.0):
+                return True
+        except OSError:
+            return False
+
+    def ensure_running(
+        self,
+        port: int = 22,
+        probe_fn: Optional[Callable[[str, int], bool]] = None,
+    ) -> Dict[str, Any]:
+        probe = probe_fn or self._tcp_listening
+        if probe("127.0.0.1", port):
+            pid = self.proc_manager.get_pid()
+            return {
+                "managed": pid is not None,
+                "running": True,
+                "pid": pid,
+                "detail": (
+                    f"managed loopback sshd running on 127.0.0.1:{port} (pid {pid})"
+                    if pid is not None
+                    else f"host sshd listening on 127.0.0.1:{port}"
+                ),
+            }
+
+        sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if Path("/usr/sbin/sshd").is_file() else None)
+        if not sshd_bin:
+            return {
+                "managed": False,
+                "running": False,
+                "pid": None,
+                "detail": (
+                    f"sshd not found and 127.0.0.1:{port} is not listening. "
+                    "Install openssh-server (e.g. 'apt-get update && apt-get install -y openssh-server') "
+                    "and re-run 'opsairlock install --runtime native'."
+                ),
+            }
+
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            return {
+                "managed": False,
+                "running": False,
+                "pid": None,
+                "detail": (
+                    f"Local sshd is not listening on 127.0.0.1:{port}. "
+                    "Start sshd as root (e.g. 'sudo service ssh start') before granting SSH passes."
+                ),
+            }
+
+        Path("/run/sshd").mkdir(parents=True, exist_ok=True)
+        ssh_dir = Path("/etc/ssh")
+        if ssh_dir.is_dir() and not list(ssh_dir.glob("ssh_host_*_key")):
+            if shutil.which("ssh-keygen") is not None:
+                subprocess.run(["ssh-keygen", "-A"], capture_output=True, check=False)
+
+        cmd = [
+            sshd_bin,
+            "-D",
+            "-e",
+            "-o", f"Port={port}",
+            "-o", "ListenAddress=127.0.0.1",
+            "-o", "PubkeyAuthentication=yes",
+            "-o", "PasswordAuthentication=no",
+            "-o", "UsePAM=no",
+        ]
+        pid = self.proc_manager.start(cmd, force_recreate=True)
+        deadline = time.monotonic() + 2.0
+        ok = False
+        while time.monotonic() < deadline:
+            if probe("127.0.0.1", port):
+                ok = True
+                break
+            time.sleep(0.1)
+        return {
+            "managed": True,
+            "running": ok,
+            "pid": pid if ok else None,
+            "detail": (
+                f"auto-started loopback sshd on 127.0.0.1:{port} (pid {pid}, log {self.proc_manager.log_file})"
+                if ok
+                else f"failed to start loopback sshd on 127.0.0.1:{port} (see {self.proc_manager.log_file})"
+            ),
+        }
+
+    def stop(self) -> bool:
+        return self.proc_manager.stop()

@@ -1,4 +1,4 @@
-"""Unit tests for OpsAirlock v0.6.0 native Warpgate runtime, port conflict avoidance, and PID process management."""
+"""Unit tests for OpsAirlock v0.6.1 native Warpgate runtime, port conflict avoidance, and PID process management."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class _BytesResp:
 
 class TestNativeRuntimeV060(unittest.TestCase):
     def test_version_and_pinned_sha256_constants(self) -> None:
-        self.assertEqual(__version__, "0.6.0")
+        self.assertEqual(__version__, "0.6.1")
         self.assertEqual(UPSTREAM_WARPGATE_VERSION, "0.30.0")
         self.assertIn("x86_64-linux", WARPGATE_RELEASE_SHA256)
         self.assertIn("arm64-linux", WARPGATE_RELEASE_SHA256)
@@ -302,6 +302,55 @@ class TestNativeRuntimeV060(unittest.TestCase):
             self.assertEqual(maybe_sudo(["sudo", "rm", "-rf", "/tmp/x"]), ["rm", "-rf", "/tmp/x"])
         with mock.patch("opsairlock.runtime.os.geteuid", return_value=1000):
             self.assertEqual(maybe_sudo(["sudo", "-n", "/usr/local/sbin/helper", "provision"]), ["sudo", "-n", "/usr/local/sbin/helper", "provision"])
+
+
+    def test_loopback_sshd_manager_auto_starts_only_when_needed(self) -> None:
+        from opsairlock.runtime import LoopbackSshdManager
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            mgr = LoopbackSshdManager(home)
+
+            # 1. Host sshd already listening -> zero interference
+            res_host = mgr.ensure_running(port=22, probe_fn=lambda h, p: True)
+            self.assertTrue(res_host["running"])
+            self.assertFalse(res_host["managed"])
+
+            # 2. Not listening & root & sshd present -> auto-starts loopback-only sshd
+            probe_calls = {"n": 0}
+
+            def _probe(h: str, p: int) -> bool:
+                probe_calls["n"] += 1
+                return probe_calls["n"] >= 2
+
+            with mock.patch("opsairlock.runtime.os.geteuid", return_value=0),                  mock.patch("opsairlock.runtime.shutil.which", side_effect=lambda x: "/usr/sbin/sshd" if x == "sshd" else None),                  mock.patch("opsairlock.runtime.Path.mkdir"),                  mock.patch.object(mgr.proc_manager, "start", return_value=51515) as m_start:
+                res_auto = mgr.ensure_running(port=22, probe_fn=_probe)
+                self.assertTrue(res_auto["running"])
+                self.assertTrue(res_auto["managed"])
+                self.assertEqual(res_auto["pid"], 51515)
+                cmd = m_start.call_args[0][0]
+                self.assertIn("ListenAddress=127.0.0.1", cmd)
+                self.assertIn("Port=22", cmd)
+                self.assertIn("PasswordAuthentication=no", cmd)
+                self.assertIn("PubkeyAuthentication=yes", cmd)
+                self.assertIn("UsePAM=no", cmd)
+
+            # 3. Not listening & sshd missing -> clear install hint
+            with mock.patch("opsairlock.runtime.shutil.which", return_value=None),                  mock.patch("opsairlock.runtime.Path.is_file", return_value=False):
+                res_miss = mgr.ensure_running(port=22, probe_fn=lambda h, p: False)
+                self.assertFalse(res_miss["running"])
+                self.assertIn("openssh-server", res_miss["detail"])
+
+    def test_sandbox_plan_unlocks_shadow_for_pubkey_only_auth(self) -> None:
+        from opsairlock.sandbox import build_sandbox_plan
+
+        for prof, kw in (
+            ("readonly", {}),
+            ("workspace", {"workdir": "/opt/app"}),
+            ("deploy", {"workdir": "/opt/app"}),
+        ):
+            plan = build_sandbox_plan(profile=prof, username="human-ops-t1", **kw)
+            self.assertIn(["sudo", "usermod", "-p", "*", "human-ops-t1"], plan["commands"])
 
 
 if __name__ == "__main__":

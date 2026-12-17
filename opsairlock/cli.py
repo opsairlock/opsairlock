@@ -52,6 +52,7 @@ from .doctor import check_sshd_listening, render_doctor, run_doctor
 from .runtime import (
     RUNTIME_MODES,
     DaemonManager,
+    LoopbackSshdManager,
     get_runtime,
     maybe_sudo,
     resolve_loopback_port,
@@ -253,6 +254,7 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
             pass
         env_existing = load_env(home)
         DaemonManager(home).stop()
+        LoopbackSshdManager(home).stop()
         try:
             get_runtime(env_existing, home).stop()
         except Exception:
@@ -365,9 +367,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     if not args.dry_run:
         if runtime_mode == "native":
-            sshd_chk = check_sshd_listening(host="127.0.0.1", port=int(env.get("SSH_PORT", "22")))
-            if sshd_chk["status"] != "GREEN":
-                print(f"[WARNING] {sshd_chk['detail']}", file=sys.stderr)
+            sshd_res = LoopbackSshdManager(home).ensure_running(port=int(env.get("SSH_PORT", "22")))
+            if sshd_res["running"]:
+                if sshd_res["managed"]:
+                    print(f"Loopback SSHD : {sshd_res['detail']}", flush=True)
+            else:
+                print(f"[WARNING] {sshd_res['detail']}", file=sys.stderr, flush=True)
         data_dir = home / "warpgate-data"
         runtime.setup(env)
         _sync_warpgate_yaml(home, env, enable_agent_ssh=False)
@@ -963,9 +968,9 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     )
 
     def _show_link(info: Dict[str, Any]) -> None:
-        print("=== OpsAirlock Slack Pairing ===")
-        print(f"Open link in browser to connect Slack: {info.get('pair_url')}")
-        print("Waiting for Slack authorization...")
+        print("=== OpsAirlock Slack Pairing ===", flush=True)
+        print(f"Open link in browser to connect Slack: {info.get('pair_url')}", flush=True)
+        print("Waiting for Slack authorization...", flush=True)
 
     paired = client.start_pairing(channel_type=args.channel, on_pair_url=_show_link)
     env["OPSAIRLOCK_ROUTER_URL"] = router_url
