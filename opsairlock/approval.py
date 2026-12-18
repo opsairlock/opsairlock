@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import os
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -94,6 +97,8 @@ class ApprovalClient:
         self.server_label = _clean(server_label or os.environ.get("OPSAIRLOCK_TARGET", "prod-server"))
         self.poll_interval = poll_interval
         self.timeout_seconds = timeout_seconds
+        self._tls = threading.local()
+        self._ssl_ctx: Optional[ssl.SSLContext] = None
 
     @property
     def is_configured(self) -> bool:
@@ -108,6 +113,51 @@ class ApprovalClient:
                 f"Refusing to connect to non-HTTPS remote router URL: {self.router_url!r}"
             )
 
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_ctx is None:
+            self._ssl_ctx = build_tls_context()
+        return self._ssl_ctx
+
+    def _close_thread_conn(self) -> None:
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._tls.conn = None
+        self._tls.conn_key = None
+
+    def _get_thread_conn(
+        self, parsed: urllib.parse.ParseResult, timeout: float
+    ) -> http.client.HTTPConnection:
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        key = (parsed.scheme, host, port)
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None and getattr(self._tls, "conn_key", None) == key:
+            conn.timeout = timeout
+            if getattr(conn, "sock", None) is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    self._close_thread_conn()
+                    conn = None
+        else:
+            self._close_thread_conn()
+            conn = None
+
+        if conn is None:
+            if parsed.scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    host, port, timeout=timeout, context=self._get_ssl_context()
+                )
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            self._tls.conn = conn
+            self._tls.conn_key = key
+        return conn
+
     def _request(
         self,
         method: str,
@@ -115,34 +165,84 @@ class ApprovalClient:
         payload: Optional[Dict[str, Any]] = None,
         with_auth: bool = True,
         extra_headers: Optional[Dict[str, str]] = None,
+        timeout: float = 15.0,
     ) -> Dict[str, Any]:
         self._validate_router_url_scheme()
+        parsed = urllib.parse.urlparse(self.router_url)
+        base_path = parsed.path.rstrip("/")
+        full_path = f"{base_path}{path}" if base_path else path
         url = f"{self.router_url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers: Dict[str, str] = {"Accept": "application/json", "User-Agent": f"OpsAirlock-CLI/{__version__}"}
+        headers: Dict[str, str] = {
+            "Accept": "application/json",
+            "User-Agent": f"OpsAirlock-CLI/{__version__}",
+            "Connection": "keep-alive",
+        }
         if with_auth and self.router_token:
             headers["Authorization"] = f"Bearer {self.router_token}"
         if extra_headers:
             headers.update(extra_headers)
         if data is not None:
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=15, context=build_tls_context()) as resp:
-            raw = resp.read().decode("utf-8").strip()
-            return json.loads(raw) if raw else {}
+
+        last_exc: Optional[BaseException] = None
+        for attempt in range(2):
+            conn = self._get_thread_conn(parsed, timeout=timeout)
+            try:
+                conn.request(method, full_path, body=data, headers=headers)
+                resp = conn.getresponse()
+                raw_bytes = resp.read()
+                status = resp.status
+                reason = resp.reason
+                resp_headers = resp.headers
+                should_close = bool(
+                    getattr(resp, "will_close", False)
+                    or str(resp.getheader("Connection", "") or "").strip().lower() == "close"
+                )
+                if should_close:
+                    self._close_thread_conn()
+                if status >= 400:
+                    raise urllib.error.HTTPError(
+                        url, status, reason, resp_headers, io.BytesIO(raw_bytes)
+                    )
+                raw = raw_bytes.decode("utf-8").strip()
+                return json.loads(raw) if raw else {}
+            except urllib.error.HTTPError:
+                raise
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+            ) as exc:
+                self._close_thread_conn()
+                last_exc = exc
+                if attempt == 0:
+                    continue
+                raise urllib.error.URLError(exc) from exc
+            except (http.client.HTTPException, OSError) as exc:
+                self._close_thread_conn()
+                last_exc = exc
+                raise urllib.error.URLError(exc) from exc
+        raise urllib.error.URLError(last_exc or OSError("HTTP request failed"))
 
     def start_pairing(
         self,
         channel_type: str = "slack",
         on_pair_url: Optional[Callable[[Dict[str, Any]], None]] = None,
+        host_summary: str = "",
     ) -> Dict[str, Any]:
         """Initiate zero-ID pairing via clickable URL / QR page and poll for issued token."""
         if not self.router_url:
             self.router_url = DEFAULT_ROUTER_URL
+        pair_body: Dict[str, Any] = {"server_label": self.server_label, "channel_type": channel_type}
+        if host_summary:
+            pair_body["host_summary"] = host_summary
         started = self._request(
             "POST",
             "/api/v1/pair/start",
-            {"server_label": self.server_label, "channel_type": channel_type},
+            pair_body,
             with_auth=False,
         )
         if on_pair_url is not None:
@@ -259,11 +359,19 @@ class ApprovalClient:
         }
         return self._request("POST", "/api/v1/digest", payload)
 
-    def poll_next_command(self) -> Optional[Dict[str, Any]]:
-        """Poll next Slack-dispatched management command from Approval Router."""
+    def poll_next_command(
+        self,
+        wait: int = 0,
+        host_summary: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Poll next Slack-dispatched management command from Approval Router (supports Long-Polling)."""
         if not self.is_configured:
             return None
-        res = self._request("GET", "/api/v1/commands/next")
+        wait_clamped = max(0, min(int(wait or 0), 20))
+        path = f"/api/v1/commands/next?wait={wait_clamped}" if wait_clamped > 0 else "/api/v1/commands/next"
+        extra = {"X-OpsAirlock-Host-Summary": host_summary} if host_summary else None
+        req_timeout = max(15.0, float(wait_clamped) + 10.0)
+        res = self._request("GET", path, extra_headers=extra, timeout=req_timeout)
         return res.get("command")
 
     def post_command_result(self, cmd_id: str, status: str, result_text: str) -> Dict[str, Any]:
@@ -361,15 +469,14 @@ class ApprovalClient:
         details = self.mint_agent_token_details(actor=actor, expires_at=expires_at)
         return str(details["agent_token"]) if details else None
 
-    def execute_via_router(
+    def _dispatch_mcp_via_router(
         self,
-        actor: str,
-        command: str,
+        body: Dict[str, Any],
         timeout: int = 30,
         poll_interval: float = 0.5,
-        approval_id: str = "",
+        wait: int = 15,
     ) -> Dict[str, Any]:
-        """Dispatch a sandboxed MCP shell command over HTTPS 443 via Approval Router."""
+        """Internal helper to submit /api/v1/mcp/exec and long-poll until completion."""
         if not self.is_configured:
             return {
                 "exit_code": 126,
@@ -377,9 +484,6 @@ class ApprovalClient:
                 "stderr": "OpsAirlock Router is not configured.",
             }
         try:
-            body: Dict[str, Any] = {"actor": actor, "command": command, "timeout": int(timeout)}
-            if approval_id:
-                body["approval_id"] = approval_id
             created = self._request(
                 "POST",
                 "/api/v1/mcp/exec",
@@ -394,6 +498,7 @@ class ApprovalClient:
             }
 
         exec_id = str(created.get("exec_id", ""))
+        host_summary = str(created.get("host_summary", "") or "")
         if not exec_id:
             return {
                 "exit_code": 1,
@@ -401,43 +506,118 @@ class ApprovalClient:
                 "stderr": "Router did not return an exec_id.",
             }
 
+        wait_cap = max(0, min(int(wait or 0), 20))
         deadline = time.monotonic() + max(15.0, float(timeout) + 15.0)
         while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            step_wait = min(wait_cap, int(remaining)) if wait_cap > 0 else 0
+            poll_path = f"/api/v1/mcp/exec/{exec_id}?wait={step_wait}" if step_wait > 0 else f"/api/v1/mcp/exec/{exec_id}"
+            req_timeout = max(15.0, float(step_wait) + 10.0)
             try:
-                status_resp = self._request("GET", f"/api/v1/mcp/exec/{exec_id}", with_auth=True)
+                status_resp = self._request("GET", poll_path, with_auth=True, timeout=req_timeout)
             except Exception as exc:
                 return {
                     "exit_code": 1,
                     "stdout": "",
                     "stderr": f"Router poll error while waiting for MCP output: {exc}",
                 }
+            if status_resp.get("host_summary"):
+                host_summary = str(status_resp.get("host_summary", ""))
             st = str(status_resp.get("status", "PENDING")).upper()
             if st in ("COMPLETED", "FAILED"):
+                queue_ms = status_resp.get("queue_ms")
                 raw_text = str(status_resp.get("result_text", "") or "")
                 try:
                     parsed = json.loads(raw_text)
-                    if isinstance(parsed, dict) and "exit_code" in parsed:
-                        out: Dict[str, Any] = {
-                            "exit_code": int(parsed.get("exit_code", 0)),
-                            "stdout": str(parsed.get("stdout", "")),
-                            "stderr": str(parsed.get("stderr", "")),
-                        }
-                        if parsed.get("approval_required"):
-                            out["approval_required"] = True
-                            if isinstance(parsed.get("rule_ids"), list):
-                                out["rule_ids"] = [str(r) for r in parsed["rule_ids"]]
+                    if isinstance(parsed, dict):
+                        out: Dict[str, Any] = dict(parsed)
+                        if "exit_code" in out and out["exit_code"] is not None:
+                            out["exit_code"] = int(out["exit_code"])
+                        if "stdout" in out:
+                            out["stdout"] = str(out["stdout"])
+                        if "stderr" in out:
+                            out["stderr"] = str(out["stderr"])
+                        if queue_ms is not None:
+                            out["queue_ms"] = int(queue_ms)
+                        if host_summary:
+                            out["host_summary"] = host_summary
+                        if out.get("approval_required") and isinstance(out.get("rule_ids"), list):
+                            out["rule_ids"] = [str(r) for r in out["rule_ids"]]
                         return out
                 except json.JSONDecodeError:
                     pass
-                return {
+                out_fallback: Dict[str, Any] = {
                     "exit_code": 0 if st == "COMPLETED" else 1,
                     "stdout": raw_text if st == "COMPLETED" else "",
                     "stderr": "" if st == "COMPLETED" else raw_text,
                 }
-            time.sleep(poll_interval)
+                if queue_ms is not None:
+                    out_fallback["queue_ms"] = int(queue_ms)
+                if host_summary:
+                    out_fallback["host_summary"] = host_summary
+                return out_fallback
+            if step_wait <= 0:
+                time.sleep(poll_interval)
 
         return {
             "exit_code": 124,
             "stdout": "",
             "stderr": f"Timed out waiting for VPS daemon to execute command ({timeout}s). Ensure opsairlock-daemon is running.",
         }
+
+    def execute_via_router(
+        self,
+        actor: str,
+        command: str,
+        timeout: int = 30,
+        poll_interval: float = 0.5,
+        approval_id: str = "",
+        wait: int = 15,
+    ) -> Dict[str, Any]:
+        """Dispatch a sandboxed MCP shell command over HTTPS 443 via Approval Router."""
+        body: Dict[str, Any] = {
+            "action": "mcp_exec",
+            "actor": actor,
+            "command": command,
+            "timeout": int(timeout),
+        }
+        if approval_id:
+            body["approval_id"] = approval_id
+        return self._dispatch_mcp_via_router(
+            body=body, timeout=timeout, poll_interval=poll_interval, wait=wait
+        )
+
+    def start_job_via_router(
+        self,
+        actor: str,
+        command: str,
+        max_duration_sec: int = 300,
+        approval_id: str = "",
+        wait: int = 15,
+    ) -> Dict[str, Any]:
+        """Dispatch a detached background job (start_job) over HTTPS 443 via Approval Router."""
+        body: Dict[str, Any] = {
+            "action": "mcp_start_job",
+            "actor": actor,
+            "command": command,
+            "max_duration_sec": max(10, min(int(max_duration_sec), 1800)),
+        }
+        if approval_id:
+            body["approval_id"] = approval_id
+        return self._dispatch_mcp_via_router(body=body, timeout=30, wait=wait)
+
+    def poll_job_via_router(
+        self,
+        actor: str,
+        job_id: str,
+        tail_lines: int = 50,
+        wait: int = 15,
+    ) -> Dict[str, Any]:
+        """Poll a detached background job (poll_job) over HTTPS 443 via Approval Router."""
+        body: Dict[str, Any] = {
+            "action": "mcp_poll_job",
+            "actor": actor,
+            "job_id": str(job_id).strip(),
+            "tail_lines": max(1, min(int(tail_lines or 50), 200)),
+        }
+        return self._dispatch_mcp_via_router(body=body, timeout=30, wait=wait)

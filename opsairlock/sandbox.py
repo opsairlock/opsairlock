@@ -520,10 +520,16 @@ def teardown_sandbox_user(os_user: str, runner=None) -> List[List[str]]:
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or "").strip()
                 raise RuntimeError(f"opsairlock-priv-helper teardown failed (rc={res.returncode}): {detail}")
+            try:
+                from .jobs import cleanup_jobs_dir
+                cleanup_jobs_dir(safe_user)
+            except Exception:
+                pass
             return [cmd]
     cmds = [
         ["sudo", "usermod", "-L", safe_user],
         ["sudo", "pkill", "-9", "-u", safe_user],
+        ["sudo", "rm", "-rf", f"/tmp/opsairlock-jobs-{safe_user}"],
         ["sudo", "crontab", "-r", "-u", safe_user],
         ["sudo", "rm", "-f", f"/etc/sudoers.d/opsairlock-{safe_user}"],
         ["sudo", "userdel", "-r", "-f", safe_user],

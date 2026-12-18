@@ -195,6 +195,7 @@ class OpsAirlockMCPServer:
                 approval_id = str(decision.get("request_id", "") or "")
 
         transport_used = "dry_run" if self.dry_run else "direct_ssh"
+        extra_meta: Dict[str, Any] = {}
         if self.dry_run:
             stdout = f"[dry-run] {self.user}:{self.target}@{self.host}:{self.ssh_port} $ {command}\n"
             stderr = ""
@@ -237,6 +238,9 @@ class OpsAirlockMCPServer:
             stdout = str(r_res.get("stdout", ""))
             stderr = str(r_res.get("stderr", ""))
             exit_code = int(r_res.get("exit_code", 1))
+            for mk in ("queue_ms", "exec_ms", "host_summary"):
+                if r_res.get(mk) is not None and r_res.get(mk) != "":
+                    extra_meta[mk] = r_res[mk]
         else:
             ssh_cmd = self._build_direct_ssh_cmd(command)
             try:
@@ -262,7 +266,7 @@ class OpsAirlockMCPServer:
         self._append_audit_entry(
             audit_id, command, exit_code, duration_ms, verdict=verdict, rule_ids=rule_ids
         )
-        return {
+        out_dict: Dict[str, Any] = {
             "audit_id": audit_id,
             "exit_code": exit_code,
             "verdict": verdict,
@@ -270,6 +274,154 @@ class OpsAirlockMCPServer:
             "stdout": stdout,
             "stderr": stderr,
         }
+        out_dict.update(extra_meta)
+        return out_dict
+
+    def start_job(self, command: str, max_duration_sec: int = 300) -> Dict[str, Any]:
+        audit_id = secrets.token_hex(6)
+        start = time.monotonic()
+        max_dur = max(10, min(int(max_duration_sec or 300), 1800))
+
+        hits = classify_command(command)
+        critical_hits = [h for h in hits if h["severity"] == "CRITICAL"]
+        if (
+            not self.dry_run
+            and not critical_hits
+            and os.environ.get("OPSAIRLOCK_MCP_BLOCK_SECRET_ACCESS", "1") == "1"
+            and any(h.get("rule_id") == "SECRET_ACCESS" for h in hits)
+        ):
+            critical_hits = [{"rule_id": "SECRET_ACCESS", "severity": "CRITICAL"}]
+        rule_ids = [h["rule_id"] for h in hits]
+        verdict = "ALLOWED"
+        approval_id = ""
+
+        if critical_hits and not self.dry_run:
+            decision = self.approval_client.request_approval(
+                actor=self.user,
+                channel="AGENT_MCP",
+                command=command,
+                rule_ids=[h["rule_id"] for h in critical_hits],
+                severity="CRITICAL",
+            )
+            verdict = str(decision.get("verdict", "DENIED"))
+            if not decision.get("approved"):
+                duration_ms = int((time.monotonic() - start) * 1000)
+                self._append_audit_entry(
+                    audit_id, f"[start_job] {command}", exit_code=126, duration_ms=duration_ms,
+                    verdict=verdict, rule_ids=rule_ids,
+                )
+                return {
+                    "audit_id": audit_id,
+                    "exit_code": 126,
+                    "verdict": verdict,
+                    "stderr": decision.get("reason", "Blocked by OpsAirlock guardrail."),
+                }
+            approval_id = str(decision.get("request_id", "") or "")
+
+        if self.dry_run:
+            res: Dict[str, Any] = {
+                "audit_id": audit_id,
+                "exit_code": 0,
+                "verdict": verdict,
+                "transport": "dry_run",
+                "job_id": f"job_{secrets.token_hex(6)}",
+                "status": "running",
+                "effective_timeout_sec": max_dur,
+            }
+            self._append_audit_entry(audit_id, f"[start_job] {command}", 0, int((time.monotonic() - start) * 1000), verdict=verdict, rule_ids=rule_ids)
+            return res
+
+        if not (self.approval_client.is_configured and self.transport != "ssh"):
+            return {
+                "audit_id": audit_id,
+                "exit_code": 126,
+                "verdict": "DENIED_UNSUPPORTED_TRANSPORT",
+                "stderr": "start_job requires router_https_443 transport.",
+            }
+
+        r_res = self.approval_client.start_job_via_router(
+            actor=self.user,
+            command=command,
+            max_duration_sec=max_dur,
+            approval_id=approval_id,
+        )
+        if not approval_id and r_res.get("approval_required"):
+            policy_rules = [str(r) for r in (r_res.get("rule_ids") or ["POLICY_REQUIRED"])]
+            for pr in policy_rules:
+                if pr not in rule_ids:
+                    rule_ids.append(pr)
+            decision = self.approval_client.request_approval(
+                actor=self.user,
+                channel="AGENT_MCP",
+                command=command,
+                rule_ids=policy_rules,
+                severity="CRITICAL",
+            )
+            verdict = str(decision.get("verdict", "DENIED"))
+            if not decision.get("approved"):
+                duration_ms = int((time.monotonic() - start) * 1000)
+                self._append_audit_entry(
+                    audit_id, f"[start_job] {command}", exit_code=126, duration_ms=duration_ms,
+                    verdict=verdict, rule_ids=rule_ids,
+                )
+                return {
+                    "audit_id": audit_id,
+                    "exit_code": 126,
+                    "verdict": verdict,
+                    "stderr": decision.get("reason", "Blocked by OpsAirlock daemon policy guardrail."),
+                }
+            approval_id = str(decision.get("request_id", "") or "")
+            r_res = self.approval_client.start_job_via_router(
+                actor=self.user,
+                command=command,
+                max_duration_sec=max_dur,
+                approval_id=approval_id,
+            )
+
+        rc = int(r_res.get("exit_code", 0) if r_res.get("exit_code") is not None else 0)
+        duration_ms = int((time.monotonic() - start) * 1000)
+        self._append_audit_entry(
+            audit_id, f"[start_job:{r_res.get('job_id', '-')}] {command}", rc, duration_ms,
+            verdict=verdict, rule_ids=rule_ids,
+        )
+        out = dict(r_res)
+        out["audit_id"] = audit_id
+        out["exit_code"] = rc
+        out["verdict"] = verdict
+        out["transport"] = "router_https_443"
+        return out
+
+    def poll_job(self, job_id: str, tail_lines: int = 50) -> Dict[str, Any]:
+        from .jobs import JOB_ID_RE
+        jid = str(job_id or "").strip()
+        if not JOB_ID_RE.fullmatch(jid):
+            return {
+                "exit_code": 2,
+                "error_code": "INVALID_JOB_ID",
+                "stderr": f"Invalid job_id format: {job_id!r}",
+            }
+        tail_n = max(1, min(int(tail_lines or 50), 200))
+        if self.dry_run:
+            return {
+                "job_id": jid,
+                "status": "exited",
+                "exit_code": 0,
+                "elapsed_sec": 0,
+                "tail_output": "[dry-run]",
+                "log_truncated": False,
+                "transport": "dry_run",
+            }
+        if not (self.approval_client.is_configured and self.transport != "ssh"):
+            return {
+                "exit_code": 126,
+                "stderr": "poll_job requires router_https_443 transport.",
+            }
+        r_res = self.approval_client.poll_job_via_router(
+            actor=self.user, job_id=jid, tail_lines=tail_n
+        )
+        out = dict(r_res)
+        out["transport"] = "router_https_443"
+        return out
 
     def handle_request(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(request, dict):
@@ -341,6 +493,49 @@ class OpsAirlockMCPServer:
                             ),
                             "inputSchema": {"type": "object", "properties": {}},
                         },
+                        {
+                            "name": "start_job",
+                            "description": (
+                                "Start a detached long-running background shell job inside the sandboxed remote host "
+                                "(through the same HITL guardrail as airlock_exec; max 2 concurrent jobs)."
+                            ),
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "command": {
+                                        "type": "string",
+                                        "description": "Shell command to run asynchronously in the background.",
+                                    },
+                                    "max_duration_sec": {
+                                        "type": "integer",
+                                        "description": "Maximum job runtime in seconds (clamped to 10..1800, default 300).",
+                                        "default": 300,
+                                    },
+                                },
+                                "required": ["command"],
+                            },
+                        },
+                        {
+                            "name": "poll_job",
+                            "description": (
+                                "Read-only poll of a background job's status, exit code, elapsed time, and log tail."
+                            ),
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "job_id": {
+                                        "type": "string",
+                                        "description": "Job ID returned by start_job (format: job_<12 hex chars>).",
+                                    },
+                                    "tail_lines": {
+                                        "type": "integer",
+                                        "description": "Number of trailing log lines to return (1..200, default 50).",
+                                        "default": 50,
+                                    },
+                                },
+                                "required": ["job_id"],
+                            },
+                        },
                     ]
                 },
             }
@@ -396,6 +591,57 @@ class OpsAirlockMCPServer:
                     "result": {
                         "content": [{"type": "text", "text": json.dumps(exec_res, indent=2)}],
                         "isError": exec_res["exit_code"] != 0,
+                    },
+                }
+            if tool_name == "start_job":
+                command = str(args.get("command", "")).strip()
+                if not command:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Missing required argument 'command'."},
+                    }
+                try:
+                    max_dur = max(10, min(1800, int(args.get("max_duration_sec", 300))))
+                except (TypeError, ValueError):
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Invalid 'max_duration_sec': must be an integer between 10 and 1800."},
+                    }
+                job_res = self.start_job(command, max_duration_sec=max_dur)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(job_res, indent=2)}],
+                        "isError": int(job_res.get("exit_code", 0) or 0) != 0,
+                    },
+                }
+            if tool_name == "poll_job":
+                job_id = str(args.get("job_id", "")).strip()
+                if not job_id:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Missing required argument 'job_id'."},
+                    }
+                try:
+                    tail_lines = max(1, min(200, int(args.get("tail_lines", 50))))
+                except (TypeError, ValueError):
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Invalid 'tail_lines': must be an integer between 1 and 200."},
+                    }
+                poll_res = self.poll_job(job_id, tail_lines=tail_lines)
+                is_err = "error_code" in poll_res or (poll_res.get("status") is None and int(poll_res.get("exit_code", 0) or 0) != 0)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(poll_res, indent=2)}],
+                        "isError": is_err,
                     },
                 }
             return {

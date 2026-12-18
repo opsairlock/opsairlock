@@ -270,7 +270,8 @@ def execute_mcp_command(
             actor, command, rc, int((time.monotonic() - start) * 1000),
             verdict=verdict, rule_ids=rule_ids, target=grant_target,
         )
-        payload = {"exit_code": rc, "stdout": out, "stderr": err}
+        exec_ms = max(0, int((time.monotonic() - start) * 1000))
+        payload = {"exit_code": rc, "stdout": out, "stderr": err, "exec_ms": exec_ms}
         return {"status": "COMPLETED" if rc == 0 else "FAILED", "result_text": json.dumps(payload)}
 
     try:
@@ -299,6 +300,7 @@ def execute_mcp_command(
             "exit_code": rc,
             "stdout": stdout_txt,
             "stderr": stderr_txt,
+            "exec_ms": max(0, int(elapsed_s * 1000)),
         }
         return {"status": "COMPLETED" if rc == 0 else "FAILED", "result_text": json.dumps(payload)}
     except subprocess.TimeoutExpired:
@@ -316,6 +318,246 @@ def execute_mcp_command(
         payload = {"exit_code": 1, "stdout": "", "stderr": f"Sandbox execution failed: {exc}"}
         return {"status": "FAILED", "result_text": json.dumps(payload)}
 
+
+
+def _run_jobs_cli_as_user(os_user: str, sub_args: List[str], timeout: int = 20) -> Dict[str, Any]:
+    """Invoke opsairlock.jobs inside os_user UID boundary using the existing hardened bash sudoers rule."""
+    import getpass
+    try:
+        current_user = getpass.getuser()
+    except Exception:
+        current_user = ""
+    bash_script = 'py="$1"; shift; exec "$py" -m opsairlock.jobs "$@"'
+    if current_user == os_user:
+        cmd = [sys.executable, "-m", "opsairlock.jobs"] + sub_args
+    else:
+        cmd = [
+            "sudo", "-n", "-u", os_user, "--",
+            "/bin/bash", "--noprofile", "--norc", "-c", bash_script, "--",
+            sys.executable,
+        ] + sub_args
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    raw = (proc.stdout or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw.splitlines()[-1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    err_detail = (proc.stderr or raw or f"opsairlock.jobs exited with code {proc.returncode}").strip()
+    return {"exit_code": proc.returncode or 1, "stderr": err_detail[:4000]}
+
+
+def _find_active_grant(actor: str, registry: Optional[GrantRegistry] = None) -> Optional[Dict[str, Any]]:
+    reg = registry or GrantRegistry()
+    now = utc_now()
+    for g in reg.list_active():
+        if g.get("username") == actor and g.get("status") == "active":
+            try:
+                if parse_iso_utc(str(g["expires_at"])) > now:
+                    return g
+            except Exception:
+                continue
+    return None
+
+
+def _enforce_server_hitl(
+    actor: str,
+    command: str,
+    approval_id: str,
+    grant_target: str,
+    start: float,
+    approval_client: Optional[ApprovalClient],
+) -> tuple[Optional[Dict[str, str]], str, List[str]]:
+    """Shared server-side HITL check for mcp_exec and mcp_start_job."""
+    hits = classify_command(command)
+    critical_hits = [h for h in hits if h["severity"] == "CRITICAL"]
+    rule_ids = [h["rule_id"] for h in hits]
+    verdict = "ALLOWED"
+    approval_mode = os.environ.get("OPSAIRLOCK_MCP_APPROVAL_MODE", "risk").strip().lower()
+    allowed_prefixes_raw = os.environ.get("OPSAIRLOCK_MCP_ALLOWED_PREFIXES", "").strip()
+    if approval_mode == "all" and not critical_hits:
+        critical_hits = [{"rule_id": "POLICY_APPROVE_ALL", "severity": "CRITICAL"}]
+        rule_ids = list(rule_ids) + ["POLICY_APPROVE_ALL"]
+    elif allowed_prefixes_raw and not critical_hits:
+        prefixes = [px.strip() for px in allowed_prefixes_raw.split(",") if px.strip()]
+        cmd_strip = command.strip()
+        has_shell_meta = any(tok in cmd_strip for tok in (";", "&", "|", "`", "$(", "$", "*", "?", "[", "\n", "\r", ">", "<", "\x00"))
+        if prefixes and (has_shell_meta or not any(cmd_strip == px or cmd_strip.startswith(px + " ") for px in prefixes)):
+            critical_hits = [{"rule_id": "POLICY_OUTSIDE_WHITELIST", "severity": "CRITICAL"}]
+            rule_ids = list(rule_ids) + ["POLICY_OUTSIDE_WHITELIST"]
+    if not critical_hits and os.environ.get("OPSAIRLOCK_MCP_BLOCK_SECRET_ACCESS", "1") == "1":
+        if any(h.get("rule_id") == "SECRET_ACCESS" for h in hits):
+            critical_hits = [{"rule_id": "SECRET_ACCESS", "severity": "CRITICAL"}]
+    if critical_hits:
+        with _CONSUMED_APPROVAL_LOCK:
+            already_used = bool(approval_id and approval_id in _CONSUMED_APPROVAL_IDS)
+        if already_used:
+            _append_daemon_mcp_audit(
+                actor, command, 126, int((time.monotonic() - start) * 1000),
+                verdict="DENIED_REPLAY", rule_ids=rule_ids, target=grant_target,
+            )
+            payload = {
+                "exit_code": 126,
+                "stdout": "",
+                "stderr": f"Blocked by OpsAirlock daemon HITL guardrail: approval_id '{approval_id}' already consumed (replay blocked).",
+            }
+            return {"status": "FAILED", "result_text": json.dumps(payload)}, "DENIED_REPLAY", rule_ids
+        consume_fn = getattr(approval_client, "consume_approval", None)
+        if callable(consume_fn):
+            verified = bool(approval_id and consume_fn(approval_id, actor=actor, command=command))
+        else:
+            verified = bool(
+                approval_id
+                and approval_client is not None
+                and approval_client.verify_approval(approval_id, actor=actor, command=command)
+            )
+        if not verified:
+            _append_daemon_mcp_audit(
+                actor, command, 126, int((time.monotonic() - start) * 1000),
+                verdict="DENIED_HITL", rule_ids=rule_ids, target=grant_target,
+            )
+            rules = ", ".join(h["rule_id"] for h in critical_hits)
+            payload = {
+                "exit_code": 126,
+                "stdout": "",
+                "stderr": f"Blocked by OpsAirlock daemon HITL guardrail ({rules}): verified approval_id required.",
+                "approval_required": True,
+                "rule_ids": [h["rule_id"] for h in critical_hits],
+            }
+            return {"status": "FAILED", "result_text": json.dumps(payload)}, "DENIED_HITL", rule_ids
+        verdict = "APPROVED"
+        with _CONSUMED_APPROVAL_LOCK:
+            _CONSUMED_APPROVAL_IDS[approval_id] = time.monotonic()
+            while len(_CONSUMED_APPROVAL_IDS) > _MAX_CONSUMED_APPROVAL_CACHE:
+                _CONSUMED_APPROVAL_IDS.popitem(last=False)
+    return None, verdict, rule_ids
+
+
+def execute_mcp_start_job(
+    args: List[str],
+    registry: Optional[GrantRegistry] = None,
+    job_runner: Optional[Callable[[str, str, str, int], Dict[str, Any]]] = None,
+    approval_client: Optional[ApprovalClient] = None,
+) -> Dict[str, str]:
+    """Start a detached background job inside an active, non-expired sandboxed agent user."""
+    if len(args) < 3:
+        payload = {"exit_code": 2, "stderr": "Malformed mcp_start_job arguments."}
+        return {"status": "FAILED", "result_text": json.dumps(payload)}
+
+    start = time.monotonic()
+    actor = str(args[0]).strip()
+    try:
+        max_duration_sec = max(10, min(int(args[1]), 1800))
+    except ValueError:
+        max_duration_sec = 300
+    command = str(args[2])
+    approval_id = str(args[3]).strip() if len(args) >= 4 else ""
+
+    active_grant = _find_active_grant(actor, registry=registry)
+    if not active_grant:
+        _append_daemon_mcp_audit(
+            actor, f"[start_job] {command}", 126, int((time.monotonic() - start) * 1000),
+            verdict="DENIED_EXPIRED_GRANT",
+        )
+        payload = {
+            "exit_code": 126,
+            "stderr": f"OpsAirlock: agent grant '{actor}' is expired, revoked, or not found on this host.",
+        }
+        return {"status": "FAILED", "result_text": json.dumps(payload)}
+
+    grant_target = str(active_grant.get("target", ""))
+    blocked, verdict, rule_ids = _enforce_server_hitl(
+        actor=actor,
+        command=command,
+        approval_id=approval_id,
+        grant_target=grant_target,
+        start=start,
+        approval_client=approval_client,
+    )
+    if blocked is not None:
+        return blocked
+
+    grant_remaining_sec = max(
+        1, int((parse_iso_utc(str(active_grant["expires_at"])) - utc_now()).total_seconds())
+    )
+    effective_timeout_sec = max(1, min(max_duration_sec, grant_remaining_sec))
+    os_user = sanitize_os_username(actor)
+
+    if job_runner is not None:
+        res = job_runner(os_user, actor, command, effective_timeout_sec)
+    else:
+        res = _run_jobs_cli_as_user(
+            os_user,
+            [
+                "start",
+                "--os-user", os_user,
+                "--actor", actor,
+                "--timeout", str(effective_timeout_sec),
+                "--command", command,
+            ],
+        )
+
+    rc = int(res.get("exit_code", 0) if res.get("exit_code") is not None else 0)
+    exec_ms = max(0, int((time.monotonic() - start) * 1000))
+    res["exec_ms"] = exec_ms
+    _append_daemon_mcp_audit(
+        actor, f"[start_job:{res.get('job_id', '-')}] {command}", rc, exec_ms,
+        verdict=verdict, rule_ids=rule_ids, target=grant_target,
+    )
+    return {"status": "COMPLETED" if rc == 0 else "FAILED", "result_text": json.dumps(res)}
+
+
+def execute_mcp_poll_job(
+    args: List[str],
+    registry: Optional[GrantRegistry] = None,
+    job_poller: Optional[Callable[[str, str, str, int], Dict[str, Any]]] = None,
+) -> Dict[str, str]:
+    """Poll a detached background job strictly within the caller's active sandboxed actor boundary."""
+    if len(args) < 2:
+        payload = {"exit_code": 2, "stderr": "Malformed mcp_poll_job arguments."}
+        return {"status": "FAILED", "result_text": json.dumps(payload)}
+
+    start = time.monotonic()
+    actor = str(args[0]).strip()
+    job_id = str(args[1]).strip()
+    try:
+        tail_lines = max(1, min(int(args[2]) if len(args) >= 3 else 50, 200))
+    except ValueError:
+        tail_lines = 50
+
+    from .jobs import JOB_ID_RE
+    if not JOB_ID_RE.fullmatch(job_id):
+        payload = {"exit_code": 2, "error_code": "INVALID_JOB_ID", "stderr": f"Invalid job_id format: {job_id!r}"}
+        return {"status": "FAILED", "result_text": json.dumps(payload)}
+
+    active_grant = _find_active_grant(actor, registry=registry)
+    if not active_grant:
+        payload = {
+            "exit_code": 126,
+            "stderr": f"OpsAirlock: agent grant '{actor}' is expired, revoked, or not found on this host.",
+        }
+        return {"status": "FAILED", "result_text": json.dumps(payload)}
+
+    os_user = sanitize_os_username(actor)
+    if job_poller is not None:
+        res = job_poller(os_user, actor, job_id, tail_lines)
+    else:
+        res = _run_jobs_cli_as_user(
+            os_user,
+            [
+                "poll",
+                "--os-user", os_user,
+                "--actor", actor,
+                "--job-id", job_id,
+                "--tail-lines", str(tail_lines),
+            ],
+        )
+
+    res["exec_ms"] = max(0, int((time.monotonic() - start) * 1000))
+    ok = "error_code" not in res and not (res.get("status") is None and int(res.get("exit_code", 0) or 0) != 0)
+    return {"status": "COMPLETED" if ok else "FAILED", "result_text": json.dumps(res)}
 
 def _build_safe_local_url(local_base_url: str, path: str, allow_admin: bool = False) -> str:
     """Strictly anchor proxy path to local_base_url; blocks @host, //host, CRLF, and /@warpgate/admin."""
@@ -568,6 +810,8 @@ def run_daemon_loop(
     once: bool = False,
     local_base_url: str = "https://127.0.0.1:8888",
     external_host: str = "",
+    host_summary: str = "",
+    wait_seconds: int = 15,
 ) -> int:
     """Poll Approval Router for Slack management commands and post results back."""
     if not client.is_configured:
@@ -598,9 +842,16 @@ def run_daemon_loop(
                     proxy_wake_ev.clear()
         threading.Thread(target=_proxy_bg, daemon=True).start()
 
-    def _run_mcp_async(c_id: str, c_args: List[str]) -> None:
+    def _dispatch_mcp_action(act_name: str, c_args: List[str]) -> Dict[str, str]:
+        if act_name == "mcp_start_job":
+            return execute_mcp_start_job(c_args, approval_client=client)
+        if act_name == "mcp_poll_job":
+            return execute_mcp_poll_job(c_args)
+        return execute_mcp_command(c_args, approval_client=client)
+
+    def _run_mcp_async(c_id: str, act_name: str, c_args: List[str]) -> None:
         try:
-            res = execute_mcp_command(c_args, approval_client=client)
+            res = _dispatch_mcp_action(act_name, c_args)
             client.post_command_result(c_id, res["status"], res["result_text"])
         except Exception as exc:
             err_payload = json.dumps({"exit_code": 1, "stdout": "", "stderr": f"Daemon MCP worker error: {exc}"})
@@ -624,9 +875,14 @@ def run_daemon_loop(
         threading.Thread(target=_expired_sweep_bg, daemon=True).start()
 
     consecutive_errors = 0
+    effective_wait = 0 if once else max(0, min(int(wait_seconds or 0), 20))
     while True:
+        poll_t0 = time.monotonic()
         try:
-            cmd = client.poll_next_command()
+            try:
+                cmd = client.poll_next_command(wait=effective_wait, host_summary=host_summary)
+            except TypeError:
+                cmd = client.poll_next_command()
             consecutive_errors = 0
         except Exception as exc:
             consecutive_errors += 1
@@ -639,15 +895,18 @@ def run_daemon_loop(
         if cmd:
             cmd_id = str(cmd["cmd_id"])
             action = str(cmd.get("action", ""))
+            act_lower = action.strip().lower()
             args = list(cmd.get("args") or [])
             try:
-                if action.strip().lower() == "mcp_exec":
+                if act_lower in ("mcp_exec", "mcp_start_job", "mcp_poll_job"):
                     if once:
-                        res = execute_mcp_command(args, approval_client=client)
+                        res = _dispatch_mcp_action(act_lower, args)
                         client.post_command_result(cmd_id, res["status"], res["result_text"])
                     else:
                         if _MCP_EXEC_SEMAPHORE.acquire(blocking=False):
-                            threading.Thread(target=_run_mcp_async, args=(cmd_id, args), daemon=True).start()
+                            threading.Thread(
+                                target=_run_mcp_async, args=(cmd_id, act_lower, args), daemon=True
+                            ).start()
                         else:
                             busy_payload = json.dumps({
                                 "exit_code": 126,
@@ -658,11 +917,13 @@ def run_daemon_loop(
                 else:
                     res = execute_remote_action(action, args, cli_runner=cli_runner)
                     client.post_command_result(cmd_id, res["status"], res["result_text"])
-                    if action.strip().lower() == "grant" and res.get("status") == "COMPLETED":
+                    if act_lower == "grant" and res.get("status") == "COMPLETED":
                         proxy_wake_ev.set()
                 processed += 1
             except Exception as exc:
                 print(f"[opsairlock-daemon] command {cmd_id} ({action}) error: {exc}", file=sys.stderr)
         if once:
             return processed
-        time.sleep(poll_interval)
+        # If Long-Poll actually waited on server or just processed a command, reconnect immediately.
+        if not cmd and (effective_wait <= 0 or (time.monotonic() - poll_t0) < 0.5):
+            time.sleep(poll_interval)

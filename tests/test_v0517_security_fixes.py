@@ -31,7 +31,7 @@ def _load_priv_helper():
 
 class TestV0517SecurityFixes(unittest.TestCase):
     def test_version_and_pyyaml_dependency(self):
-        self.assertEqual(__version__, "0.6.1")
+        self.assertEqual(__version__, "0.6.2")
         pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('dependencies = ["PyYAML>=6.0"]', pyproject)
 

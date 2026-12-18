@@ -705,3 +705,97 @@ class LoopbackSshdManager:
 
     def stop(self) -> bool:
         return self.proc_manager.stop()
+
+
+def sanitize_host_summary(raw: Any) -> str:
+    """Sanitize host_summary to safe ASCII subset [A-Za-z0-9._/| -] and clamp to 64 chars."""
+    import re as _re
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = _re.sub(r"[^A-Za-z0-9._/| -]+", "", s)
+    s = _re.sub(r"\s+", " ", s).strip()
+    return s[:64]
+
+
+def _detect_ram_gb() -> int:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = int(parts[1])
+                        return max(1, int(round(kb / (1024 * 1024))))
+    except Exception:
+        pass
+    try:
+        if hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                return max(1, int(round((pages * page_size) / (1024 ** 3))))
+    except Exception:
+        pass
+    return 0
+
+
+def _detect_gpu_label(
+    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    run_fn: Callable[..., Any] = subprocess.run,
+) -> str:
+    """Probe nvidia-smi (PATH then /usr/local/nvidia/bin/nvidia-smi) and return compact GPU label."""
+    import re as _re
+    smi = which_fn("nvidia-smi")
+    if not smi and Path("/usr/local/nvidia/bin/nvidia-smi").is_file():
+        smi = "/usr/local/nvidia/bin/nvidia-smi"
+    if not smi:
+        return "none"
+    try:
+        proc = run_fn(
+            [smi, "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if getattr(proc, "returncode", 1) != 0:
+            return "none"
+        lines = [ln.strip() for ln in str(getattr(proc, "stdout", "") or "").splitlines() if ln.strip()]
+        if not lines:
+            return "none"
+        first = _re.sub(r"^(?:NVIDIA|Tesla|GeForce)\s+", "", lines[0], flags=_re.IGNORECASE).strip()
+        first = _re.sub(r"^(?:Tesla|GeForce)\s+", "", first, flags=_re.IGNORECASE).strip()
+        first = _re.sub(r"[^A-Za-z0-9._-]+", "", first)[:12] or "GPU"
+        if len(lines) > 1:
+            suffix = f"x{len(lines)}"
+            return f"{first[: max(1, 12 - len(suffix))]}{suffix}"
+        return first
+    except Exception:
+        return "none"
+
+
+def collect_host_summary(
+    hostname_fn: Callable[[], str] = socket.gethostname,
+    cpu_count_fn: Callable[[], Optional[int]] = os.cpu_count,
+    ram_gb_fn: Callable[[], int] = _detect_ram_gb,
+    gpu_fn: Callable[[], str] = _detect_gpu_label,
+) -> str:
+    """Collect compact, safe host fingerprint '<short_host> | <cores>c/<ram>G/<gpu>' (<=64 chars, never raises)."""
+    try:
+        raw_host = str(hostname_fn() or "host").strip().split(".")[0][:20] or "host"
+    except Exception:
+        raw_host = "host"
+    try:
+        cores = int(cpu_count_fn() or 1)
+    except Exception:
+        cores = 1
+    try:
+        ram_gb = int(ram_gb_fn() or 0)
+    except Exception:
+        ram_gb = 0
+    try:
+        gpu = str(gpu_fn() or "none").strip() or "none"
+    except Exception:
+        gpu = "none"
+    return sanitize_host_summary(f"{raw_host} | {cores}c/{ram_gb}G/{gpu}")

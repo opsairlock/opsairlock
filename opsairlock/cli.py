@@ -50,6 +50,7 @@ from .config import (
 from .config import render_systemd_daemon_unit, save_env
 from .doctor import check_sshd_listening, render_doctor, run_doctor
 from .runtime import (
+    collect_host_summary,
     RUNTIME_MODES,
     DaemonManager,
     LoopbackSshdManager,
@@ -972,7 +973,10 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         print(f"Open link in browser to connect Slack: {info.get('pair_url')}", flush=True)
         print("Waiting for Slack authorization...", flush=True)
 
-    paired = client.start_pairing(channel_type=args.channel, on_pair_url=_show_link)
+    host_summary = collect_host_summary()
+    if host_summary:
+        print(f"Host: {host_summary}", flush=True)
+    paired = client.start_pairing(channel_type=args.channel, on_pair_url=_show_link, host_summary=host_summary)
     env["OPSAIRLOCK_ROUTER_URL"] = router_url
     env["OPSAIRLOCK_ROUTER_TOKEN"] = str(paired["token"])
     import re as _re_sub
@@ -1022,7 +1026,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         router_token=env.get("OPSAIRLOCK_ROUTER_TOKEN", ""),
         server_label=env.get("TARGET_NAME", DEFAULT_TARGET_NAME),
     )
-    count = run_daemon_loop(client, cli_runner=main, poll_interval=args.poll_interval, once=args.once, local_base_url=local_api_base_url(env), external_host=env.get('EXTERNAL_HOST', ''))
+    host_summary = collect_host_summary()
+    if host_summary:
+        print(f"Host: {host_summary}", flush=True)
+    count = run_daemon_loop(client, cli_runner=main, poll_interval=args.poll_interval, once=args.once, local_base_url=local_api_base_url(env), external_host=env.get('EXTERNAL_HOST', ''), host_summary=host_summary)
     if args.once:
         print(f"Daemon processed {count} remote command(s).")
     return 0
