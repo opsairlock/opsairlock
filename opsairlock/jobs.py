@@ -430,6 +430,7 @@ def poll_local_job(
             "elapsed_sec": elapsed_sec,
             "tail_output": tail_output,
             "log_truncated": bool(meta.get("log_truncated", False)),
+            "log_path": f"{dir_path}/{job_id}.log",
         }
     finally:
         os.close(dir_fd)

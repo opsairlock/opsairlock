@@ -391,7 +391,7 @@ class OpsAirlockMCPServer:
         out["transport"] = "router_https_443"
         return out
 
-    def poll_job(self, job_id: str, tail_lines: int = 50) -> Dict[str, Any]:
+    def poll_job(self, job_id: str, tail_lines: int = 50, wait_sec: int = 0) -> Dict[str, Any]:
         from .jobs import JOB_ID_RE
         jid = str(job_id or "").strip()
         if not JOB_ID_RE.fullmatch(jid):
@@ -401,6 +401,7 @@ class OpsAirlockMCPServer:
                 "stderr": f"Invalid job_id format: {job_id!r}",
             }
         tail_n = max(1, min(int(tail_lines or 50), 200))
+        wait_s = max(0, min(int(wait_sec or 0), 60))
         if self.dry_run:
             return {
                 "job_id": jid,
@@ -416,12 +417,26 @@ class OpsAirlockMCPServer:
                 "exit_code": 126,
                 "stderr": "poll_job requires router_https_443 transport.",
             }
-        r_res = self.approval_client.poll_job_via_router(
-            actor=self.user, job_id=jid, tail_lines=tail_n
-        )
-        out = dict(r_res)
-        out["transport"] = "router_https_443"
-        return out
+        deadline = time.monotonic() + wait_s if wait_s > 0 else 0.0
+        while True:
+            r_res = self.approval_client.poll_job_via_router(
+                actor=self.user, job_id=jid, tail_lines=tail_n
+            )
+            out = dict(r_res)
+            out["transport"] = "router_https_443"
+            if wait_s <= 0:
+                return out
+            if "error_code" in out:
+                return out
+            status = out.get("status")
+            if status is None and int(out.get("exit_code", 0) or 0) != 0:
+                return out
+            if status != "running":
+                return out
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return out
+            time.sleep(min(5.0, max(0.2, remaining)))
 
     def handle_request(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(request, dict):
@@ -479,7 +494,7 @@ class OpsAirlockMCPServer:
                                     },
                                     "timeout": {
                                         "type": "integer",
-                                        "description": "Execution timeout in seconds (default 30).",
+                                        "description": "Execution timeout in seconds (1..120, default 30).",
                                         "default": 30,
                                     },
                                 },
@@ -532,6 +547,11 @@ class OpsAirlockMCPServer:
                                         "description": "Number of trailing log lines to return (1..200, default 50).",
                                         "default": 50,
                                     },
+                                    "wait_sec": {
+                                        "type": "integer",
+                                        "description": "Optional local long-poll wait in seconds (0..60, default 0). Polls until the job exits or wait_sec elapses.",
+                                        "default": 0,
+                                    },
                                 },
                                 "required": ["job_id"],
                             },
@@ -577,12 +597,12 @@ class OpsAirlockMCPServer:
                         "error": {"code": -32602, "message": "Missing required argument 'command'."},
                     }
                 try:
-                    timeout = max(1, min(300, int(args.get("timeout", 30))))
+                    timeout = max(1, min(120, int(args.get("timeout", 30))))
                 except (TypeError, ValueError):
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "error": {"code": -32602, "message": "Invalid 'timeout': must be an integer between 1 and 300."},
+                        "error": {"code": -32602, "message": "Invalid 'timeout': must be an integer between 1 and 120."},
                     }
                 exec_res = self.execute_remote_command(command, timeout=timeout)
                 return {
@@ -634,7 +654,15 @@ class OpsAirlockMCPServer:
                         "id": req_id,
                         "error": {"code": -32602, "message": "Invalid 'tail_lines': must be an integer between 1 and 200."},
                     }
-                poll_res = self.poll_job(job_id, tail_lines=tail_lines)
+                try:
+                    wait_sec = max(0, min(60, int(args.get("wait_sec", 0))))
+                except (TypeError, ValueError):
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Invalid 'wait_sec': must be an integer between 0 and 60."},
+                    }
+                poll_res = self.poll_job(job_id, tail_lines=tail_lines, wait_sec=wait_sec)
                 is_err = "error_code" in poll_res or (poll_res.get("status") is None and int(poll_res.get("exit_code", 0) or 0) != 0)
                 return {
                     "jsonrpc": "2.0",
