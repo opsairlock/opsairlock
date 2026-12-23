@@ -14,6 +14,43 @@ SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,48}$")
 SAFE_WORKDIR_RE = re.compile(r"^/[a-zA-Z0-9._/-]{1,200}$")
 TEMP_SANDBOX_USER_RE = re.compile(r"^(human|agent)-ops-[a-z0-9_-]{1,20}$")
 
+DEFAULT_SAFE_DEPLOY_COMPOSE = (
+    "# Managed by OpsAirlock — minimal safe starter stack (zero ports, zero mounts, zero privileges).\n"
+    "# Replace this file locally on the host with your own audited docker-compose.yml when ready.\n"
+    "services:\n"
+    "  airlock-ready:\n"
+    "    image: alpine:3.20\n"
+    "    command: [\"sleep\", \"infinity\"]\n"
+)
+
+
+def validate_deploy_ancestors(workdir: str, require_root_ownership: bool = True) -> None:
+    """Mirror opsairlock-priv-helper ancestor checks: no symlinks, and root-owned non-writable ancestors."""
+    import stat
+
+    wd = Path(workdir)
+    if os.path.lexists(str(wd)) and wd.is_symlink():
+        raise ValueError(f"Refusing deploy workdir symlink: {workdir}")
+    cur = Path("/")
+    for part in wd.parts[1:-1]:
+        cur = cur / part
+        if not os.path.lexists(str(cur)):
+            continue
+        st_anc = os.lstat(str(cur))
+        if stat.S_ISLNK(st_anc.st_mode):
+            raise ValueError(f"Refusing deploy workdir with symlink ancestor: {cur}")
+        if require_root_ownership:
+            if st_anc.st_uid != 0:
+                raise ValueError(
+                    f"Deploy workdir {workdir!r} has non-root-owned ancestor {str(cur)!r} (uid={st_anc.st_uid}). "
+                    "Use a root-owned parent directory such as '/srv/<project>'."
+                )
+            if st_anc.st_mode & 0o022:
+                raise ValueError(
+                    f"Deploy workdir {workdir!r} has group/world-writable ancestor {str(cur)!r}. "
+                    "Use a locked root-owned parent directory such as '/srv/<project>'."
+                )
+
 
 def sanitize_os_username(username: str) -> str:
     """Derive a POSIX-safe Linux username for temporary sandboxed accounts."""

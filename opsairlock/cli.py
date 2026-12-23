@@ -1068,21 +1068,91 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     return 0
 
 
-def _prepare_deploy_workdirs(env: Dict[str, str], requested_dirs: List[str]) -> List[str]:
-    """Validate, create if missing, and merge allowed workdirs (auto-provisioning default if empty)."""
-    from .config import default_deploy_workdir, resolve_allowed_workdirs
-    from .sandbox import validate_workdir
+def _ensure_dir_exists(norm: str) -> None:
+    """Create workdir, falling back to sudo mkdir -p when parent is root-owned (e.g. /srv)."""
+    p = Path(norm)
+    if p.is_dir():
+        return
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except PermissionError:
+        res = subprocess.run(maybe_sudo(["sudo", "mkdir", "-p", norm]), capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise OSError(f"Failed to create directory {norm!r} via sudo: {detail}")
 
-    existing = resolve_allowed_workdirs(env, os_env={})
+
+def _write_starter_deploy_compose(compose_path: Path) -> None:
+    """Write minimal safe starter docker-compose.yml (0644), falling back to sudo tee when root-owned."""
+    from .sandbox import DEFAULT_SAFE_DEPLOY_COMPOSE
+
+    try:
+        compose_path.write_text(DEFAULT_SAFE_DEPLOY_COMPOSE, encoding="utf-8")
+        try:
+            os.chmod(compose_path, 0o644)
+        except OSError:
+            pass
+    except PermissionError:
+        res = subprocess.run(
+            maybe_sudo(["sudo", "tee", str(compose_path)]),
+            input=DEFAULT_SAFE_DEPLOY_COMPOSE,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise OSError(f"Failed to initialize {str(compose_path)!r} via sudo: {detail}")
+        subprocess.run(maybe_sudo(["sudo", "chmod", "0644", str(compose_path)]), capture_output=True, text=True, check=False)
+
+
+def _prepare_deploy_workdirs(
+    env: Dict[str, str],
+    requested_dirs: List[str],
+    *,
+    require_root_ancestors: bool = True,
+) -> List[str]:
+    """Validate root ancestors, create dir + starter compose if absent, audit existing compose, and merge whitelist."""
+    from .config import default_deploy_workdir, resolve_allowed_workdirs
+    from .sandbox import audit_deploy_compose_risks, validate_deploy_ancestors, validate_workdir
+
+    raw_existing = resolve_allowed_workdirs(env, os_env={})
+    existing: List[str] = []
+    for old_wd in raw_existing:
+        try:
+            validate_deploy_ancestors(old_wd, require_root_ownership=require_root_ancestors)
+            existing.append(old_wd)
+        except ValueError:
+            print(
+                f"[migrated] Dropped incompatible deploy workdir from whitelist: {old_wd}",
+                file=sys.stderr,
+            )
+
     targets = [str(d).strip() for d in (requested_dirs or []) if str(d).strip()]
-    if not targets and not existing:
-        targets = [default_deploy_workdir()]
+    if not targets:
+        targets = list(existing) if existing else [default_deploy_workdir()]
 
     validated_new: List[str] = []
     for raw_dir in targets:
         expanded = str(Path(raw_dir).expanduser())
         norm = validate_workdir(expanded)
-        Path(norm).mkdir(parents=True, exist_ok=True)
+        validate_deploy_ancestors(norm, require_root_ownership=require_root_ancestors)
+        _ensure_dir_exists(norm)
+        compose_path = Path(norm) / "docker-compose.yml"
+        if compose_path.is_symlink():
+            raise ValueError(f"Refusing symlink docker-compose.yml in deploy workdir: {compose_path}")
+        if not compose_path.exists():
+            _write_starter_deploy_compose(compose_path)
+            print(
+                f"[initialized] Created minimal safe docker-compose.yml in {norm} "
+                "(replace it locally on this host with your own stack when ready)."
+            )
+        risks = audit_deploy_compose_risks(compose_path)
+        if risks:
+            joined = "; ".join(risks)
+            raise ValueError(
+                f"Deploy workdir {norm!r} failed docker-compose.yml security audit (fail-closed): {joined}"
+            )
         validated_new.append(norm)
 
     merged: List[str] = []

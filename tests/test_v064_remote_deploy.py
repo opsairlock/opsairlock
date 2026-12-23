@@ -1,4 +1,4 @@
-"""Contract tests for OpsAirlock v0.6.5 Remote Deploy Capability Spec v1.0."""
+"""Contract tests for OpsAirlock v0.6.6 Remote Deploy Capability Spec v1.0."""
 
 from __future__ import annotations
 
@@ -29,12 +29,12 @@ from opsairlock.runtime import DaemonManager
 class TestV064RemoteDeploy(unittest.TestCase):
     def test_version_alignment(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        self.assertEqual(__version__, "0.6.5")
-        self.assertIn('version = "0.6.5"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, "0.6.6")
+        self.assertIn('version = "0.6.6"', (root / "pyproject.toml").read_text(encoding="utf-8"))
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
-        self.assertEqual(sj["version"], "0.6.5")
-        self.assertEqual(sj["packages"][0]["version"], "0.6.5")
-        self.assertIn("v0.6.5", (root / "install.sh").read_text(encoding="utf-8"))
+        self.assertEqual(sj["version"], "0.6.6")
+        self.assertEqual(sj["packages"][0]["version"], "0.6.6")
+        self.assertIn("v0.6.6", (root / "install.sh").read_text(encoding="utf-8"))
 
     def test_ac07_total_function_precedence_and_invalid_env(self) -> None:
         # Default fail-closed
@@ -65,10 +65,15 @@ class TestV064RemoteDeploy(unittest.TestCase):
         )
 
     def test_ac01_ac02_install_default_and_deploy_flag(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td)
-            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            fake_wd = str((Path(td) / "srv_work").resolve(strict=False))
+            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False), \
+                 mock.patch("opsairlock.config.default_deploy_workdir", return_value=fake_wd), \
+                 mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None):
                 os.environ.pop("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY", None)
+                os.environ.pop("OPSAIRLOCK_ALLOWED_WORKDIRS", None)
                 with mock.patch("opsairlock.cli._cmd_init", side_effect=lambda a: (save_env({**load_env(home), "PROXY_MODE": "router"}, home=home), 0)[1]), \
                      mock.patch("opsairlock.cli._install_systemd_daemon", return_value=home / "daemon.pid"):
                     # AC-01: default install writes 0
@@ -87,16 +92,21 @@ class TestV064RemoteDeploy(unittest.TestCase):
                     self.assertEqual(load_env(home).get("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY"), "1")
 
     def test_ac03_ac04_ac06_deploy_cli_idempotent_offline_stale_pid_and_env_warning(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            fake_wd = str((Path(td) / "srv_work").resolve(strict=False))
             save_env({"PROXY_MODE": "router"}, home=home)
             # Write stale PID to simulate ESRCH
             pid_dir = home / "run"
             pid_dir.mkdir(parents=True, exist_ok=True)
             (pid_dir / "daemon.pid").write_text("999999\n", encoding="utf-8")
 
-            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False):
+            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False), \
+                 mock.patch("opsairlock.config.default_deploy_workdir", return_value=fake_wd), \
+                 mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None):
                 os.environ.pop("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY", None)
+                os.environ.pop("OPSAIRLOCK_ALLOWED_WORKDIRS", None)
 
                 # Offline / stale PID enable returns 0 and saves
                 out, err = io.StringIO(), io.StringIO()

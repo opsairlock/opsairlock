@@ -428,9 +428,12 @@ def resolve_allow_remote_deploy(
     return False, "default"
 
 
+DEFAULT_DEPLOY_WORKDIR = "/srv/opsairlock-work"
+
+
 def default_deploy_workdir() -> str:
-    """Default safe, user-writable project directory for zero-arg 'opsairlock deploy enable'."""
-    return str((Path.home() / "opsairlock-work").resolve(strict=False))
+    """Default root-ancestor-safe project directory for zero-arg 'opsairlock deploy enable'."""
+    return DEFAULT_DEPLOY_WORKDIR
 
 
 def resolve_allowed_workdirs(

@@ -20,12 +20,12 @@ class TestV0525CIFix(unittest.TestCase):
 
     def test_version_alignment_v0525(self) -> None:
         root = Path(__file__).resolve().parent.parent
-        self.assertEqual(__version__, "0.6.5")
-        self.assertIn('version = "0.6.5"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, "0.6.6")
+        self.assertIn('version = "0.6.6"', (root / "pyproject.toml").read_text(encoding="utf-8"))
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
-        self.assertEqual(sj["version"], "0.6.5")
-        self.assertEqual(sj["packages"][0]["version"], "0.6.5")
-        self.assertIn("v0.6.5", (root / "install.sh").read_text(encoding="utf-8"))
+        self.assertEqual(sj["version"], "0.6.6")
+        self.assertEqual(sj["packages"][0]["version"], "0.6.6")
+        self.assertIn("v0.6.6", (root / "install.sh").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
