@@ -48,7 +48,7 @@ class _FakeApprovalClient:
 
 class TestV0521P0Fixes(unittest.TestCase):
     def test_version_alignment(self) -> None:
-        self.assertEqual(__version__, "0.6.6")
+        self.assertEqual(__version__, "0.6.7")
 
     def test_has_active_human_grant_gates_correctly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

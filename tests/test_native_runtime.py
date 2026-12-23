@@ -48,7 +48,7 @@ class _BytesResp:
 
 class TestNativeRuntimeV060(unittest.TestCase):
     def test_version_and_pinned_sha256_constants(self) -> None:
-        self.assertEqual(__version__, "0.6.6")
+        self.assertEqual(__version__, "0.6.7")
         self.assertEqual(UPSTREAM_WARPGATE_VERSION, "0.30.0")
         self.assertIn("x86_64-linux", WARPGATE_RELEASE_SHA256)
         self.assertIn("arm64-linux", WARPGATE_RELEASE_SHA256)

@@ -34,7 +34,7 @@ from opsairlock.ttl import GrantRegistry
 
 class TestV0522P0Fixes(unittest.TestCase):
     def test_version_alignment(self) -> None:
-        self.assertEqual(__version__, "0.6.6")
+        self.assertEqual(__version__, "0.6.7")
 
     def test_revoke_agent_tokens_propagates_errors_and_cli_exits_nonzero(self) -> None:
         client = ApprovalClient(

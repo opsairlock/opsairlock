@@ -1,4 +1,4 @@
-"""Contract tests for OpsAirlock v0.6.6 Pre-Flight Deploy Audit & Root-Ancestor Alignment (Spec v1.2)."""
+"""Contract tests for OpsAirlock v0.6.7 Pre-Flight Deploy Audit & Root-Ancestor Alignment (Spec v1.2)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from opsairlock.sandbox import (
 
 class TestV066DeployPreflight(unittest.TestCase):
     def test_starter_compose_passes_audit_cleanly(self) -> None:
-        self.assertEqual(__version__, "0.6.6")
+        self.assertEqual(__version__, "0.6.7")
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as td:
             cf = Path(td) / "docker-compose.yml"
             cf.write_text(DEFAULT_SAFE_DEPLOY_COMPOSE, encoding="utf-8")
@@ -68,7 +68,7 @@ class TestV066DeployPreflight(unittest.TestCase):
             )
 
             def selective_ancestor_check(wd: str, require_root_ownership: bool = True) -> None:
-                if wd.startswith("/home/"):
+                if wd == legacy_dir:
                     raise ValueError(f"Deploy workdir {wd!r} has non-root-owned ancestor '/home/ubuntu' (uid=1000).")
 
             with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("opsairlock.config.default_deploy_workdir", return_value=new_default),                  mock.patch("opsairlock.sandbox.validate_deploy_ancestors", side_effect=selective_ancestor_check):
