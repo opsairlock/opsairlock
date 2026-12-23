@@ -1,4 +1,4 @@
-"""Contract tests for OpsAirlock v0.6.9 Pre-Flight Deploy Audit & Root-Ancestor Alignment (Spec v1.2)."""
+"""Contract tests for OpsAirlock v0.6.10 Pre-Flight Deploy Audit & Root-Ancestor Alignment (Spec v1.2)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from opsairlock.sandbox import (
 
 class TestV066DeployPreflight(unittest.TestCase):
     def test_starter_compose_passes_audit_cleanly(self) -> None:
-        self.assertEqual(__version__, "0.6.9")
+        self.assertEqual(__version__, "0.6.10")
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as td:
             cf = Path(td) / "docker-compose.yml"
             cf.write_text(DEFAULT_SAFE_DEPLOY_COMPOSE, encoding="utf-8")

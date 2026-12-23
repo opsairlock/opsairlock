@@ -18,7 +18,7 @@ from opsairlock.config import DEFAULT_DEPLOY_WORKDIR, default_deploy_workdir, lo
 
 class TestV065DeployWorkdirs(unittest.TestCase):
     def test_version_066(self) -> None:
-        self.assertEqual(__version__, "0.6.9")
+        self.assertEqual(__version__, "0.6.10")
         self.assertEqual(default_deploy_workdir(), "/srv/opsairlock-work")
         self.assertEqual(DEFAULT_DEPLOY_WORKDIR, "/srv/opsairlock-work")
 

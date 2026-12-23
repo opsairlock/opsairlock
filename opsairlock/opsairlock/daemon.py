@@ -164,6 +164,21 @@ def execute_remote_action(
 
 
 
+
+def _resolve_sandbox_initial_cwd(active_grant: Optional[Dict[str, Any]]) -> str:
+    """Resolve deterministic initial working directory inside the sandboxed user shell."""
+    if not isinstance(active_grant, dict):
+        return "/tmp"
+    profile = str(active_grant.get("profile") or "").strip().lower()
+    workdir = str(active_grant.get("workdir") or "").strip()
+    if workdir and os.path.isabs(workdir):
+        if profile == "deploy":
+            return os.path.join(workdir, "workspace")
+        if profile == "workspace":
+            return workdir
+    return "/tmp"
+
+
 def execute_mcp_command(
     args: List[str],
     registry: Optional[GrantRegistry] = None,
@@ -290,9 +305,11 @@ def execute_mcp_command(
     try:
         # Enforce timeout INSIDE the os_user UID boundary so non-root daemon never attempts
         # SIGKILL against setuid-root sudo (which raises EPERM and deadlocks Popen.__exit__.wait).
-        wrapper_script = f'exec timeout -k 5 {int(timeout)} /bin/bash --noprofile --norc -c "$1"'
+        sandbox_cwd = _resolve_sandbox_initial_cwd(active_grant)
+        wrapper_script = f'cd -- "$2" 2>/dev/null || cd /tmp; exec timeout -k 5 {int(timeout)} /bin/bash --noprofile --norc -c "$1"'
         proc = subprocess.run(
-            ["sudo", "-n", "-u", os_user, "--", "/bin/bash", "--noprofile", "--norc", "-c", wrapper_script, "--", command],
+            ["sudo", "-n", "-u", os_user, "--", "/bin/bash", "--noprofile", "--norc", "-c", wrapper_script, "--", command, sandbox_cwd],
+            cwd="/tmp",
             capture_output=True,
             text=True,
             timeout=timeout + 15,
@@ -349,7 +366,7 @@ def _run_jobs_cli_as_user(os_user: str, sub_args: List[str], timeout: int = 20) 
             "/bin/bash", "--noprofile", "--norc", "-c", bash_script, "--",
             sys.executable,
         ] + sub_args
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    proc = subprocess.run(cmd, cwd="/tmp", capture_output=True, text=True, timeout=timeout, check=False)
     raw = (proc.stdout or "").strip()
     if raw:
         try:

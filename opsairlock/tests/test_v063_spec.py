@@ -1,4 +1,4 @@
-"""Contract tests for OpsAirlock v0.6.9 (airlock_exec timeout 1..120 alignment, poll_job log_path, local wait_sec)."""
+"""Contract tests for OpsAirlock v0.6.10 (airlock_exec timeout 1..120 alignment, poll_job log_path, local wait_sec)."""
 
 from __future__ import annotations
 
@@ -30,12 +30,12 @@ class _FakeApprovalClient:
 class V063SpecTests(unittest.TestCase):
     def test_version_alignment_0_6_3(self):
         root = Path(__file__).resolve().parent.parent
-        self.assertEqual(__version__, "0.6.9")
-        self.assertIn('version = "0.6.9"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, "0.6.10")
+        self.assertIn('version = "0.6.10"', (root / "pyproject.toml").read_text(encoding="utf-8"))
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
-        self.assertEqual(sj["version"], "0.6.9")
-        self.assertEqual(sj["packages"][0]["version"], "0.6.9")
-        self.assertIn("v0.6.9", (root / "install.sh").read_text(encoding="utf-8"))
+        self.assertEqual(sj["version"], "0.6.10")
+        self.assertEqual(sj["packages"][0]["version"], "0.6.10")
+        self.assertIn("v0.6.10", (root / "install.sh").read_text(encoding="utf-8"))
 
     def test_airlock_exec_timeout_schema_and_clamping(self):
         srv = OpsAirlockMCPServer(dry_run=True)

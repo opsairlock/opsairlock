@@ -28,7 +28,7 @@ from opsairlock.mcp_server import OpsAirlockMCPServer
 
 class TestV0518P0Fixes(unittest.TestCase):
     def test_version_is_0_5_18(self) -> None:
-        self.assertEqual(__version__, "0.6.9")
+        self.assertEqual(__version__, "0.6.10")
 
     def test_p0_2_free_port_install_skips_connect_and_daemon(self) -> None:
         for proxy_mode in ("standalone", "caddy"):
