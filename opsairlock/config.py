@@ -426,3 +426,41 @@ def resolve_allow_remote_deploy(
         if norm_cfg in ("0", "false"):
             return False, "config"
     return False, "default"
+
+
+def default_deploy_workdir() -> str:
+    """Default safe, user-writable project directory for zero-arg 'opsairlock deploy enable'."""
+    return str((Path.home() / "opsairlock-work").resolve(strict=False))
+
+
+def resolve_allowed_workdirs(
+    env_local: Optional[Dict[str, str]] = None,
+    os_env: Optional[Dict[str, str]] = None,
+) -> list[str]:
+    """Return deduplicated, validated allowed workdirs (max 20); env overrides .env.airlock."""
+    from .sandbox import validate_workdir
+
+    proc_env = os.environ if os_env is None else os_env
+    raw = (
+        proc_env.get("OPSAIRLOCK_ALLOWED_WORKDIRS")
+        or (env_local or {}).get("OPSAIRLOCK_ALLOWED_WORKDIRS")
+        or ""
+    ).strip()
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            norm = validate_workdir(item)
+        except ValueError:
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+        if len(out) >= 20:
+            break
+    return out

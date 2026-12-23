@@ -192,7 +192,13 @@ def _cmd_install(args: argparse.Namespace) -> int:
     env_after_init = load_env(home)
     if not args.dry_run:
         if getattr(args, "deploy", False):
+            try:
+                prepared = _prepare_deploy_workdirs(env_after_init, getattr(args, "deploy_dirs", None) or [])
+            except (ValueError, OSError) as exc:
+                print(f"Error preparing deploy workdir: {exc}", file=sys.stderr)
+                return 1
             env_after_init["OPSAIRLOCK_ALLOW_REMOTE_DEPLOY"] = "1"
+            env_after_init["OPSAIRLOCK_ALLOWED_WORKDIRS"] = ",".join(prepared)
             save_env(env_after_init, home=home)
         elif "OPSAIRLOCK_ALLOW_REMOTE_DEPLOY" not in env_after_init:
             env_after_init["OPSAIRLOCK_ALLOW_REMOTE_DEPLOY"] = "0"
@@ -983,17 +989,27 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     host_summary = collect_host_summary()
     if host_summary:
         print(f"Host: {host_summary}", flush=True)
-    from .config import resolve_allow_remote_deploy
+    from .config import resolve_allow_remote_deploy, resolve_allowed_workdirs
     allow_rd, _rd_src = resolve_allow_remote_deploy(env)
+    allowed_wds = resolve_allowed_workdirs(env)
     try:
         paired = client.start_pairing(
             channel_type=args.channel,
             on_pair_url=_show_link,
             host_summary=host_summary,
             allow_remote_deploy=allow_rd,
+            allowed_workdirs=allowed_wds,
         )
     except TypeError:
-        paired = client.start_pairing(channel_type=args.channel, on_pair_url=_show_link, host_summary=host_summary)
+        try:
+            paired = client.start_pairing(
+                channel_type=args.channel,
+                on_pair_url=_show_link,
+                host_summary=host_summary,
+                allow_remote_deploy=allow_rd,
+            )
+        except TypeError:
+            paired = client.start_pairing(channel_type=args.channel, on_pair_url=_show_link, host_summary=host_summary)
     env["OPSAIRLOCK_ROUTER_URL"] = router_url
     env["OPSAIRLOCK_ROUTER_TOKEN"] = str(paired["token"])
     import re as _re_sub
@@ -1052,8 +1068,36 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     return 0
 
 
+def _prepare_deploy_workdirs(env: Dict[str, str], requested_dirs: List[str]) -> List[str]:
+    """Validate, create if missing, and merge allowed workdirs (auto-provisioning default if empty)."""
+    from .config import default_deploy_workdir, resolve_allowed_workdirs
+    from .sandbox import validate_workdir
+
+    existing = resolve_allowed_workdirs(env, os_env={})
+    targets = [str(d).strip() for d in (requested_dirs or []) if str(d).strip()]
+    if not targets and not existing:
+        targets = [default_deploy_workdir()]
+
+    validated_new: List[str] = []
+    for raw_dir in targets:
+        expanded = str(Path(raw_dir).expanduser())
+        norm = validate_workdir(expanded)
+        Path(norm).mkdir(parents=True, exist_ok=True)
+        validated_new.append(norm)
+
+    merged: List[str] = []
+    seen: set[str] = set()
+    for p in existing + validated_new:
+        if p not in seen:
+            seen.add(p)
+            merged.append(p)
+        if len(merged) >= 20:
+            break
+    return merged
+
+
 def _cmd_deploy(args: argparse.Namespace) -> int:
-    from .config import resolve_allow_remote_deploy
+    from .config import resolve_allow_remote_deploy, resolve_allowed_workdirs
 
     home = get_home()
     env = load_env(home)
@@ -1062,13 +1106,23 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
 
     if action == "status":
         effective, source = resolve_allow_remote_deploy(env)
+        workdirs = resolve_allowed_workdirs(env)
         dm_st = dm.status()
         daemon_state = "daemon_online" if dm_st.get("running") else "daemon_offline"
         state_word = "enabled" if effective else "disabled"
+        wd_display = ", ".join(workdirs) if workdirs else "(none)"
         print(f"Remote deploy: {state_word} (source: {source}, {daemon_state})")
+        print(f"Allowed workdirs: {wd_display}")
         return 0
 
     target_bool = action == "enable"
+    if target_bool:
+        try:
+            merged_wds = _prepare_deploy_workdirs(env, list(getattr(args, "workdirs", None) or []))
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        env["OPSAIRLOCK_ALLOWED_WORKDIRS"] = ",".join(merged_wds)
     env["OPSAIRLOCK_ALLOW_REMOTE_DEPLOY"] = "1" if target_bool else "0"
     save_env(env, home=home)
 
@@ -1089,7 +1143,10 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
         print(f"Remote deploy {verb} (synced to running daemon).")
     else:
         print(f"Remote deploy {verb}: saved (daemon offline; will sync on next start).")
-    if not target_bool:
+    if target_bool:
+        wds = resolve_allowed_workdirs(env)
+        print(f"Allowed workdirs: {', '.join(wds)}")
+    else:
         print("Existing active sessions are unaffected; run 'opsairlock revoke' to terminate active passes immediately.")
     return 0
 
@@ -1143,6 +1200,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--token-file", help="Read router bearer token from a 0600 file")
     p_inst.add_argument("--token-stdin", action="store_true", help="Read router bearer token from stdin")
     p_inst.add_argument("--deploy", action="store_true", help="Allow remote Slack/Router 'deploy' profile grants on this host (default: disabled)")
+    p_inst.add_argument("--deploy-dir", dest="deploy_dirs", action="append", help="Allowed project directory for remote workspace/deploy grants (repeatable)")
     p_inst.add_argument("--skip-connect", action="store_true", help="Skip Slack pairing during install")
     p_inst.add_argument("--non-interactive", action="store_true")
     p_inst.add_argument("--dry-run", action="store_true")
@@ -1214,6 +1272,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_deploy = sub.add_parser("deploy", help="Enable, disable, or inspect local remote 'deploy' grant capability", allow_abbrev=False)
     p_deploy.add_argument("deploy_action", choices=["enable", "disable", "status"], help="Action: enable, disable, or status")
+    p_deploy.add_argument("workdirs", nargs="*", help="Optional project directories to authorize when enabling deploy")
     p_deploy.set_defaults(func=_cmd_deploy)
 
     p_stat = sub.add_parser("status", help="Show airlock status and active TTL grants")

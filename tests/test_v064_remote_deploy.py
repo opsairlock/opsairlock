@@ -1,4 +1,4 @@
-"""Contract tests for OpsAirlock v0.6.4 Remote Deploy Capability Spec v1.0."""
+"""Contract tests for OpsAirlock v0.6.5 Remote Deploy Capability Spec v1.0."""
 
 from __future__ import annotations
 
@@ -29,12 +29,12 @@ from opsairlock.runtime import DaemonManager
 class TestV064RemoteDeploy(unittest.TestCase):
     def test_version_alignment(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        self.assertEqual(__version__, "0.6.4")
-        self.assertIn('version = "0.6.4"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, "0.6.5")
+        self.assertIn('version = "0.6.5"', (root / "pyproject.toml").read_text(encoding="utf-8"))
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
-        self.assertEqual(sj["version"], "0.6.4")
-        self.assertEqual(sj["packages"][0]["version"], "0.6.4")
-        self.assertIn("v0.6.4", (root / "install.sh").read_text(encoding="utf-8"))
+        self.assertEqual(sj["version"], "0.6.5")
+        self.assertEqual(sj["packages"][0]["version"], "0.6.5")
+        self.assertIn("v0.6.5", (root / "install.sh").read_text(encoding="utf-8"))
 
     def test_ac07_total_function_precedence_and_invalid_env(self) -> None:
         # Default fail-closed

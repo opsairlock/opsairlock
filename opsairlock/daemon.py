@@ -887,16 +887,17 @@ def run_daemon_loop(
                 time.sleep(60.0)
         threading.Thread(target=_expired_sweep_bg, daemon=True).start()
 
-    from .config import get_home, load_env, resolve_allow_remote_deploy
+    from .config import get_home, load_env, resolve_allow_remote_deploy, resolve_allowed_workdirs
 
-    def _current_allow_remote_deploy() -> bool:
-        val, src = resolve_allow_remote_deploy(load_env(get_home()))
+    def _current_capabilities() -> tuple[bool, List[str]]:
+        env_now = load_env(get_home())
+        val, src = resolve_allow_remote_deploy(env_now)
         if src == "env_override_invalid":
             print(
                 "[opsairlock-daemon] WARNING: invalid OPSAIRLOCK_ALLOW_REMOTE_DEPLOY env value; failing closed (disabled).",
                 file=sys.stderr,
             )
-        return val
+        return val, resolve_allowed_workdirs(env_now)
 
     reload_ev = threading.Event()
     if not once:
@@ -905,10 +906,17 @@ def run_daemon_loop(
                 reload_ev.wait()
                 reload_ev.clear()
                 try:
-                    allow_rd = _current_allow_remote_deploy()
+                    allow_rd, allowed_wds = _current_capabilities()
                     sync_fn = getattr(client, "sync_capabilities", None)
                     if callable(sync_fn):
-                        sync_fn(host_summary=host_summary, allow_remote_deploy=allow_rd)
+                        try:
+                            sync_fn(
+                                host_summary=host_summary,
+                                allow_remote_deploy=allow_rd,
+                                allowed_workdirs=allowed_wds,
+                            )
+                        except TypeError:
+                            sync_fn(host_summary=host_summary, allow_remote_deploy=allow_rd)
                 except Exception:
                     pass
         threading.Thread(target=_capability_sync_bg, daemon=True).start()
@@ -924,19 +932,27 @@ def run_daemon_loop(
     effective_wait = 0 if once else max(0, min(int(wait_seconds or 0), 20))
     while True:
         poll_t0 = time.monotonic()
-        allow_rd_now = _current_allow_remote_deploy()
+        allow_rd_now, allowed_wds_now = _current_capabilities()
         try:
             try:
                 cmd = client.poll_next_command(
                     wait=effective_wait,
                     host_summary=host_summary,
                     allow_remote_deploy=allow_rd_now,
+                    allowed_workdirs=allowed_wds_now,
                 )
             except TypeError:
                 try:
-                    cmd = client.poll_next_command(wait=effective_wait, host_summary=host_summary)
+                    cmd = client.poll_next_command(
+                        wait=effective_wait,
+                        host_summary=host_summary,
+                        allow_remote_deploy=allow_rd_now,
+                    )
                 except TypeError:
-                    cmd = client.poll_next_command()
+                    try:
+                        cmd = client.poll_next_command(wait=effective_wait, host_summary=host_summary)
+                    except TypeError:
+                        cmd = client.poll_next_command()
             consecutive_errors = 0
         except Exception as exc:
             consecutive_errors += 1

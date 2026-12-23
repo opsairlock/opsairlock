@@ -31,7 +31,7 @@ from opsairlock.ttl import GrantRegistry, iso_utc, utc_now
 
 class TestV062Spec(unittest.TestCase):
     def test_t1_host_summary_single_multi_none_and_sanitize(self) -> None:
-        self.assertEqual(__version__, "0.6.4")
+        self.assertEqual(__version__, "0.6.5")
 
         # Single GPU
         gpu_single = _detect_gpu_label(
