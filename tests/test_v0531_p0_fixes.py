@@ -28,7 +28,7 @@ def _load_priv_helper():
 
 class TestV0531P0Fixes(unittest.TestCase):
     def test_version_alignment(self):
-        self.assertEqual(__version__, "0.6.7")
+        self.assertEqual(__version__, "0.6.8")
 
     def test_revoke_dry_run_is_strictly_read_only(self):
         with tempfile.TemporaryDirectory() as td:

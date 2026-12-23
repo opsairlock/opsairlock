@@ -1,4 +1,4 @@
-"""Contract tests for OpsAirlock v0.6.7 Remote Deploy Capability Spec v1.0."""
+"""Contract tests for OpsAirlock v0.6.8 Remote Deploy Capability Spec v1.0."""
 
 from __future__ import annotations
 
@@ -29,12 +29,12 @@ from opsairlock.runtime import DaemonManager
 class TestV064RemoteDeploy(unittest.TestCase):
     def test_version_alignment(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        self.assertEqual(__version__, "0.6.7")
-        self.assertIn('version = "0.6.7"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, "0.6.8")
+        self.assertIn('version = "0.6.8"', (root / "pyproject.toml").read_text(encoding="utf-8"))
         sj = json.loads((root / "server.json").read_text(encoding="utf-8"))
-        self.assertEqual(sj["version"], "0.6.7")
-        self.assertEqual(sj["packages"][0]["version"], "0.6.7")
-        self.assertIn("v0.6.7", (root / "install.sh").read_text(encoding="utf-8"))
+        self.assertEqual(sj["version"], "0.6.8")
+        self.assertEqual(sj["packages"][0]["version"], "0.6.8")
+        self.assertIn("v0.6.8", (root / "install.sh").read_text(encoding="utf-8"))
 
     def test_ac07_total_function_precedence_and_invalid_env(self) -> None:
         # Default fail-closed
@@ -71,7 +71,7 @@ class TestV064RemoteDeploy(unittest.TestCase):
             fake_wd = str((Path(td) / "srv_work").resolve(strict=False))
             with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False), \
                  mock.patch("opsairlock.config.default_deploy_workdir", return_value=fake_wd), \
-                 mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None):
+                 mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None), mock.patch("opsairlock.cli._ensure_deploy_host_prerequisites", return_value=None):
                 os.environ.pop("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY", None)
                 os.environ.pop("OPSAIRLOCK_ALLOWED_WORKDIRS", None)
                 with mock.patch("opsairlock.cli._cmd_init", side_effect=lambda a: (save_env({**load_env(home), "PROXY_MODE": "router"}, home=home), 0)[1]), \
@@ -104,7 +104,7 @@ class TestV064RemoteDeploy(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False), \
                  mock.patch("opsairlock.config.default_deploy_workdir", return_value=fake_wd), \
-                 mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None):
+                 mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None), mock.patch("opsairlock.cli._ensure_deploy_host_prerequisites", return_value=None):
                 os.environ.pop("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY", None)
                 os.environ.pop("OPSAIRLOCK_ALLOWED_WORKDIRS", None)
 

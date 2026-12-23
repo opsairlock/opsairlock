@@ -1,4 +1,4 @@
-"""Contract tests for OpsAirlock v0.6.7 Pre-Flight Deploy Audit & Root-Ancestor Alignment (Spec v1.2)."""
+"""Contract tests for OpsAirlock v0.6.8 Pre-Flight Deploy Audit & Root-Ancestor Alignment (Spec v1.2)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from opsairlock.sandbox import (
 
 class TestV066DeployPreflight(unittest.TestCase):
     def test_starter_compose_passes_audit_cleanly(self) -> None:
-        self.assertEqual(__version__, "0.6.7")
+        self.assertEqual(__version__, "0.6.8")
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as td:
             cf = Path(td) / "docker-compose.yml"
             cf.write_text(DEFAULT_SAFE_DEPLOY_COMPOSE, encoding="utf-8")
@@ -37,7 +37,7 @@ class TestV066DeployPreflight(unittest.TestCase):
 
             # Simulate non-root ancestor stat (uid=1000)
             fake_st = os.stat_result((0o40755, 0, 0, 1, 1000, 1000, 0, 0, 0, 0))
-            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("os.lstat", return_value=fake_st):
+            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("os.lstat", return_value=fake_st), mock.patch("opsairlock.cli._ensure_deploy_host_prerequisites", return_value=None):
                 os.environ.pop("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY", None)
                 os.environ.pop("OPSAIRLOCK_ALLOWED_WORKDIRS", None)
 
@@ -71,7 +71,7 @@ class TestV066DeployPreflight(unittest.TestCase):
                 if wd == legacy_dir:
                     raise ValueError(f"Deploy workdir {wd!r} has non-root-owned ancestor '/home/ubuntu' (uid=1000).")
 
-            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("opsairlock.config.default_deploy_workdir", return_value=new_default),                  mock.patch("opsairlock.sandbox.validate_deploy_ancestors", side_effect=selective_ancestor_check):
+            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("opsairlock.config.default_deploy_workdir", return_value=new_default),                  mock.patch("opsairlock.sandbox.validate_deploy_ancestors", side_effect=selective_ancestor_check), mock.patch("opsairlock.cli._ensure_deploy_host_prerequisites", return_value=None):
                 os.environ.pop("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY", None)
                 os.environ.pop("OPSAIRLOCK_ALLOWED_WORKDIRS", None)
                 out, err = io.StringIO(), io.StringIO()
@@ -99,7 +99,7 @@ class TestV066DeployPreflight(unittest.TestCase):
             bad_yaml = "services:\n  pwn:\n    image: alpine\n    privileged: true\n"
             (bad_dir / "docker-compose.yml").write_text(bad_yaml, encoding="utf-8")
 
-            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None):
+            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None), mock.patch("opsairlock.cli._ensure_deploy_host_prerequisites", return_value=None):
                 os.environ.pop("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY", None)
                 os.environ.pop("OPSAIRLOCK_ALLOWED_WORKDIRS", None)
 

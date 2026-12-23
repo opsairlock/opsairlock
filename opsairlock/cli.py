@@ -1068,6 +1068,60 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     return 0
 
 
+def _bundled_priv_helper_source() -> Optional[Path]:
+    """Locate bundled opsairlock-priv-helper inside installed wheel or source checkout."""
+    pkg_dir = Path(__file__).resolve().parent
+    for cand in (
+        pkg_dir / "data" / "opsairlock-priv-helper",
+        pkg_dir.parent / "bin" / "opsairlock-priv-helper",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _ensure_deploy_host_prerequisites() -> None:
+    """Ensure root-owned /usr/local/sbin/opsairlock-priv-helper and isolated system python3-yaml are installed."""
+    from .sandbox import PRIV_HELPER_PATH, _resolve_priv_helper
+
+    if not _resolve_priv_helper():
+        src = _bundled_priv_helper_source()
+        if src is None:
+            raise OSError(
+                f"Root-owned {PRIV_HELPER_PATH} is missing and bundled opsairlock-priv-helper was not found."
+            )
+        r1 = subprocess.run(maybe_sudo(["sudo", "install", "-d", "-m", "0755", "/usr/local/sbin"]), capture_output=True, text=True, check=False)
+        if r1.returncode != 0:
+            detail = (r1.stderr or r1.stdout or "").strip()
+            raise OSError(f"Failed to prepare /usr/local/sbin via sudo: {detail}")
+        r2 = subprocess.run(
+            maybe_sudo(["sudo", "install", "-o", "root", "-g", "root", "-m", "0755", str(src), PRIV_HELPER_PATH]),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r2.returncode != 0:
+            detail = (r2.stderr or r2.stdout or "").strip()
+            raise OSError(f"Failed to install root-owned {PRIV_HELPER_PATH} via sudo: {detail}")
+        print(f"[initialized] Installed root-owned helper to {PRIV_HELPER_PATH}.")
+
+    sys_py = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else (shutil.which("python3") or "python3")
+    chk = subprocess.run([sys_py, "-I", "-c", "import yaml"], capture_output=True, text=True, check=False)
+    if chk.returncode != 0:
+        if shutil.which("apt-get"):
+            subprocess.run(maybe_sudo(["sudo", "apt-get", "update", "-qq"]), capture_output=True, text=True, check=False)
+            subprocess.run(maybe_sudo(["sudo", "apt-get", "install", "-y", "-qq", "python3-yaml"]), capture_output=True, text=True, check=False)
+        elif shutil.which("dnf"):
+            subprocess.run(maybe_sudo(["sudo", "dnf", "install", "-y", "-q", "python3-pyyaml"]), capture_output=True, text=True, check=False)
+        chk2 = subprocess.run([sys_py, "-I", "-c", "import yaml"], capture_output=True, text=True, check=False)
+        if chk2.returncode != 0:
+            raise OSError(
+                "System python3-yaml is required for root-isolated opsairlock-priv-helper "
+                "(install via 'sudo apt-get install -y python3-yaml' or 'sudo dnf install -y python3-pyyaml')."
+            )
+        print("[initialized] Installed system python3-yaml for root-isolated opsairlock-priv-helper.")
+
+
 def _ensure_dir_exists(norm: str) -> None:
     """Create workdir, falling back to sudo mkdir -p when parent is root-owned (e.g. /srv)."""
     p = Path(norm)
@@ -1112,9 +1166,11 @@ def _prepare_deploy_workdirs(
     *,
     require_root_ancestors: bool = True,
 ) -> List[str]:
-    """Validate root ancestors, create dir + starter compose if absent, audit existing compose, and merge whitelist."""
+    """Ensure priv-helper/yaml, validate root ancestors, create dir + starter compose if absent, audit compose, and merge whitelist."""
     from .config import default_deploy_workdir, resolve_allowed_workdirs
     from .sandbox import audit_deploy_compose_risks, validate_deploy_ancestors, validate_workdir
+
+    _ensure_deploy_host_prerequisites()
 
     raw_existing = resolve_allowed_workdirs(env, os_env={})
     existing: List[str] = []

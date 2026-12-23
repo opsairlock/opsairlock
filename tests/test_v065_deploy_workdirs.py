@@ -18,7 +18,7 @@ from opsairlock.config import DEFAULT_DEPLOY_WORKDIR, default_deploy_workdir, lo
 
 class TestV065DeployWorkdirs(unittest.TestCase):
     def test_version_066(self) -> None:
-        self.assertEqual(__version__, "0.6.7")
+        self.assertEqual(__version__, "0.6.8")
         self.assertEqual(default_deploy_workdir(), "/srv/opsairlock-work")
         self.assertEqual(DEFAULT_DEPLOY_WORKDIR, "/srv/opsairlock-work")
 
@@ -30,7 +30,7 @@ class TestV065DeployWorkdirs(unittest.TestCase):
             save_env({"PROXY_MODE": "router"}, home=home)
             expected_wd = str(fake_default.resolve(strict=False))
 
-            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("opsairlock.config.default_deploy_workdir", return_value=expected_wd),                  mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None):
+            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("opsairlock.config.default_deploy_workdir", return_value=expected_wd),                  mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None), mock.patch("opsairlock.cli._ensure_deploy_host_prerequisites", return_value=None):
                 os.environ.pop("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY", None)
                 os.environ.pop("OPSAIRLOCK_ALLOWED_WORKDIRS", None)
 
@@ -58,7 +58,7 @@ class TestV065DeployWorkdirs(unittest.TestCase):
             home.mkdir()
             save_env({"PROXY_MODE": "router"}, home=home)
 
-            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None):
+            with mock.patch.dict(os.environ, {"OPSAIRLOCK_HOME": str(home)}, clear=False),                  mock.patch("opsairlock.sandbox.validate_deploy_ancestors", return_value=None), mock.patch("opsairlock.cli._ensure_deploy_host_prerequisites", return_value=None):
                 os.environ.pop("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY", None)
                 os.environ.pop("OPSAIRLOCK_ALLOWED_WORKDIRS", None)
 
