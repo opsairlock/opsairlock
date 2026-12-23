@@ -1,4 +1,4 @@
-"""Contract tests for OpsAirlock v0.6.8 Bundled priv-helper & Auto-Provisioning (Spec v1.3)."""
+"""Contract tests for OpsAirlock v0.6.9 Bundled priv-helper & Auto-Provisioning (Spec v1.3)."""
 
 from __future__ import annotations
 
@@ -18,15 +18,13 @@ from opsairlock.config import load_env, save_env
 
 class TestV068BundledPrivHelper(unittest.TestCase):
     def test_bundled_priv_helper_byte_parity_and_packaging(self) -> None:
-        self.assertEqual(__version__, "0.6.8")
+        self.assertEqual(__version__, "0.6.9")
         repo_root = Path(__file__).resolve().parent.parent
         bin_helper = repo_root / "bin" / "opsairlock-priv-helper"
-        pkg_helper = repo_root / "opsairlock" / "data" / "opsairlock-priv-helper"
+        pkg_helper = repo_root / "opsairlock" / "priv_helper_bin.py"
         self.assertTrue(pkg_helper.is_file())
         self.assertEqual(bin_helper.read_bytes(), pkg_helper.read_bytes())
         self.assertEqual(_bundled_priv_helper_source(), pkg_helper)
-        pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn("data/opsairlock-priv-helper", pyproject)
 
     def test_auto_installs_missing_priv_helper_and_checks_isolated_yaml(self) -> None:
         calls = []

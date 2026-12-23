@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opsairlock"
-version = "0.6.8"
+version = "0.6.9"
 description = "60-second zero-trust access airlock, OS sandbox, and Slack-first control plane for AI Agents and freelancers."
 readme = "README.md"
 license = {text = "AGPL-3.0-only"}
@@ -24,6 +24,3 @@ opsairlock-mcp = "opsairlock.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["opsairlock*"]
-
-[tool.setuptools.package-data]
-opsairlock = ["data/opsairlock-priv-helper"]

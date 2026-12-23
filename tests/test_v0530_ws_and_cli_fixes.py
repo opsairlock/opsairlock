@@ -15,7 +15,7 @@ from opsairlock.daemon import _bridge_ws_stream_inner, execute_remote_action
 
 class TestV0530WsAndCliFixes(unittest.TestCase):
     def test_version_is_0530(self) -> None:
-        self.assertEqual(__version__, "0.6.8")
+        self.assertEqual(__version__, "0.6.9")
 
     def test_execute_remote_action_captures_stderr(self) -> None:
         def _failing_runner(argv):

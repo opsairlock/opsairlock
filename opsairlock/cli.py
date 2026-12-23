@@ -1072,7 +1072,7 @@ def _bundled_priv_helper_source() -> Optional[Path]:
     """Locate bundled opsairlock-priv-helper inside installed wheel or source checkout."""
     pkg_dir = Path(__file__).resolve().parent
     for cand in (
-        pkg_dir / "data" / "opsairlock-priv-helper",
+        pkg_dir / "priv_helper_bin.py",
         pkg_dir.parent / "bin" / "opsairlock-priv-helper",
     ):
         if cand.is_file():
