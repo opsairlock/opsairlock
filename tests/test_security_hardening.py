@@ -588,7 +588,8 @@ class TestSecurityHardeningV040(unittest.TestCase):
         # 4. P1 #4: remote deploy & --service blocked by default
         res1 = execute_remote_action("grant", ["human", "--profile", "deploy", "--workdir", "/opt/myapp"], lambda a: 0)
         self.assertEqual(res1["status"], "FAILED")
-        self.assertIn("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY", res1["result_text"])
+        self.assertIn("REMOTE_DEPLOY_DISABLED", res1["result_text"])
+        self.assertIn("opsairlock deploy enable", res1["result_text"])
         res2 = execute_remote_action("grant", ["human", "--profile", "readonly", "--service", "nginx"], lambda a: 0)
         self.assertEqual(res2["status"], "FAILED")
 

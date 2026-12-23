@@ -579,6 +579,40 @@ class DaemonManager:
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
         self.proc_manager.stop()
 
+    def reload(self) -> bool:
+        """Send SIGHUP to running daemon for live capability sync; returns False if offline or PID stale."""
+        if self.user_unit_path.exists() and is_systemd_user_available():
+            try:
+                chk = subprocess.run(
+                    ["systemctl", "--user", "is-active", "opsairlock-daemon.service"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if chk.returncode == 0 and chk.stdout.strip() == "active":
+                    res = subprocess.run(
+                        ["systemctl", "--user", "kill", "-s", "HUP", "opsairlock-daemon.service"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    return res.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                pass
+        pid = self.proc_manager.get_pid()
+        if pid is None:
+            return False
+        sig = getattr(signal, "SIGHUP", None)
+        if sig is None:
+            return False
+        try:
+            os.kill(pid, sig)
+            return True
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+
     def status(self) -> Dict[str, Any]:
         if self.user_unit_path.exists() and is_systemd_user_available():
             try:

@@ -232,11 +232,16 @@ class ApprovalClient:
         channel_type: str = "slack",
         on_pair_url: Optional[Callable[[Dict[str, Any]], None]] = None,
         host_summary: str = "",
+        allow_remote_deploy: bool = False,
     ) -> Dict[str, Any]:
         """Initiate zero-ID pairing via clickable URL / QR page and poll for issued token."""
         if not self.router_url:
             self.router_url = DEFAULT_ROUTER_URL
-        pair_body: Dict[str, Any] = {"server_label": self.server_label, "channel_type": channel_type}
+        pair_body: Dict[str, Any] = {
+            "server_label": self.server_label,
+            "channel_type": channel_type,
+            "allow_remote_deploy": bool(allow_remote_deploy),
+        }
         if host_summary:
             pair_body["host_summary"] = host_summary
         started = self._request(
@@ -363,16 +368,41 @@ class ApprovalClient:
         self,
         wait: int = 0,
         host_summary: str = "",
+        allow_remote_deploy: Optional[bool] = None,
     ) -> Optional[Dict[str, Any]]:
         """Poll next Slack-dispatched management command from Approval Router (supports Long-Polling)."""
         if not self.is_configured:
             return None
         wait_clamped = max(0, min(int(wait or 0), 20))
         path = f"/api/v1/commands/next?wait={wait_clamped}" if wait_clamped > 0 else "/api/v1/commands/next"
-        extra = {"X-OpsAirlock-Host-Summary": host_summary} if host_summary else None
+        extra: Dict[str, str] = {}
+        if host_summary:
+            extra["X-OpsAirlock-Host-Summary"] = host_summary
+        if allow_remote_deploy is not None:
+            extra["X-OpsAirlock-Allow-Remote-Deploy"] = "1" if allow_remote_deploy else "0"
         req_timeout = max(15.0, float(wait_clamped) + 10.0)
-        res = self._request("GET", path, extra_headers=extra, timeout=req_timeout)
+        res = self._request("GET", path, extra_headers=(extra or None), timeout=req_timeout)
         return res.get("command")
+
+    def sync_capabilities(
+        self,
+        host_summary: str = "",
+        allow_remote_deploy: bool = False,
+    ) -> bool:
+        """Immediately push node capability state to Approval Router without popping commands."""
+        if not self.is_configured:
+            return False
+        extra: Dict[str, str] = {
+            "X-OpsAirlock-Sync-Only": "1",
+            "X-OpsAirlock-Allow-Remote-Deploy": "1" if allow_remote_deploy else "0",
+        }
+        if host_summary:
+            extra["X-OpsAirlock-Host-Summary"] = host_summary
+        try:
+            self._request("GET", "/api/v1/commands/next?wait=0", extra_headers=extra, timeout=10.0)
+            return True
+        except Exception:
+            return False
 
     def post_command_result(self, cmd_id: str, status: str, result_text: str) -> Dict[str, Any]:
         """Return sanitized command execution result to Approval Router."""

@@ -33,7 +33,7 @@ def _load_priv_helper():
 
 class TestV0515SecurityAndLogicFixes(unittest.TestCase):
     def test_version_is_0_5_15(self):
-        self.assertEqual(__version__, "0.6.3")
+        self.assertEqual(__version__, "0.6.4")
 
     def test_json_and_quoted_key_compose_rejected(self):
         helper = _load_priv_helper()

@@ -7,6 +7,7 @@ from collections import OrderedDict
 import io
 import json
 import os
+import signal
 import posixpath
 import secrets
 import subprocess
@@ -89,13 +90,20 @@ def execute_remote_action(
                 if flag_name not in allowed_audit_flags:
                     return {"status": "FAILED", "result_text": f"Rejected unsafe remote audit flag: {a_s}"}
     if act == "grant":
-        from .config import get_home, load_env
+        from .config import (
+            REMOTE_DEPLOY_DISABLED_ERROR_CODE,
+            REMOTE_DEPLOY_DISABLED_MESSAGE,
+            get_home,
+            load_env,
+            resolve_allow_remote_deploy,
+        )
         env_local = load_env(get_home())
-        allow_remote_deploy = (
-            os.environ.get("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY")
-            or env_local.get("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY")
-            or "0"
-        ).strip() == "1"
+        allow_remote_deploy, rd_source = resolve_allow_remote_deploy(env_local)
+        if rd_source == "env_override_invalid":
+            print(
+                "[opsairlock-daemon] WARNING: invalid OPSAIRLOCK_ALLOW_REMOTE_DEPLOY env value; failing closed (disabled).",
+                file=sys.stderr,
+            )
         allowed_workdirs_raw = (
             os.environ.get("OPSAIRLOCK_ALLOWED_WORKDIRS")
             or env_local.get("OPSAIRLOCK_ALLOWED_WORKDIRS")
@@ -105,12 +113,17 @@ def execute_remote_action(
         args_list = [str(a).strip() for a in args]
         for idx_a, a_s in enumerate(args_list):
             if not allow_remote_deploy:
-                if a_s == "--service" or a_s.startswith("--service="):
-                    return {"status": "FAILED", "result_text": "Rejected remote --service grant (set OPSAIRLOCK_ALLOW_REMOTE_DEPLOY=1 locally on host to allow)."}
-                if a_s == "--profile" and idx_a + 1 < len(args_list) and args_list[idx_a + 1].lower() == "deploy":
-                    return {"status": "FAILED", "result_text": "Rejected remote deploy profile grant (set OPSAIRLOCK_ALLOW_REMOTE_DEPLOY=1 locally on host to allow)."}
-                if a_s.lower() == "--profile=deploy":
-                    return {"status": "FAILED", "result_text": "Rejected remote deploy profile grant (set OPSAIRLOCK_ALLOW_REMOTE_DEPLOY=1 locally on host to allow)."}
+                if (
+                    a_s == "--service"
+                    or a_s.startswith("--service=")
+                    or (a_s == "--profile" and idx_a + 1 < len(args_list) and args_list[idx_a + 1].lower() == "deploy")
+                    or a_s.lower() == "--profile=deploy"
+                ):
+                    return {
+                        "status": "FAILED",
+                        "error_code": REMOTE_DEPLOY_DISABLED_ERROR_CODE,
+                        "result_text": f"{REMOTE_DEPLOY_DISABLED_ERROR_CODE}: {REMOTE_DEPLOY_DISABLED_MESSAGE}",
+                    }
             require_wd_wl = (
                 os.environ.get("OPSAIRLOCK_REQUIRE_ALLOWED_WORKDIRS")
                 or env_local.get("OPSAIRLOCK_REQUIRE_ALLOWED_WORKDIRS")
@@ -874,15 +887,56 @@ def run_daemon_loop(
                 time.sleep(60.0)
         threading.Thread(target=_expired_sweep_bg, daemon=True).start()
 
+    from .config import get_home, load_env, resolve_allow_remote_deploy
+
+    def _current_allow_remote_deploy() -> bool:
+        val, src = resolve_allow_remote_deploy(load_env(get_home()))
+        if src == "env_override_invalid":
+            print(
+                "[opsairlock-daemon] WARNING: invalid OPSAIRLOCK_ALLOW_REMOTE_DEPLOY env value; failing closed (disabled).",
+                file=sys.stderr,
+            )
+        return val
+
+    reload_ev = threading.Event()
+    if not once:
+        def _capability_sync_bg() -> None:
+            while True:
+                reload_ev.wait()
+                reload_ev.clear()
+                try:
+                    allow_rd = _current_allow_remote_deploy()
+                    sync_fn = getattr(client, "sync_capabilities", None)
+                    if callable(sync_fn):
+                        sync_fn(host_summary=host_summary, allow_remote_deploy=allow_rd)
+                except Exception:
+                    pass
+        threading.Thread(target=_capability_sync_bg, daemon=True).start()
+        if hasattr(signal, "SIGHUP") and threading.current_thread() is threading.main_thread():
+            def _on_sighup(_signum: int, _frame: Any) -> None:
+                reload_ev.set()
+            try:
+                signal.signal(signal.SIGHUP, _on_sighup)
+            except (ValueError, OSError):
+                pass
+
     consecutive_errors = 0
     effective_wait = 0 if once else max(0, min(int(wait_seconds or 0), 20))
     while True:
         poll_t0 = time.monotonic()
+        allow_rd_now = _current_allow_remote_deploy()
         try:
             try:
-                cmd = client.poll_next_command(wait=effective_wait, host_summary=host_summary)
+                cmd = client.poll_next_command(
+                    wait=effective_wait,
+                    host_summary=host_summary,
+                    allow_remote_deploy=allow_rd_now,
+                )
             except TypeError:
-                cmd = client.poll_next_command()
+                try:
+                    cmd = client.poll_next_command(wait=effective_wait, host_summary=host_summary)
+                except TypeError:
+                    cmd = client.poll_next_command()
             consecutive_errors = 0
         except Exception as exc:
             consecutive_errors += 1

@@ -22,7 +22,7 @@ from opsairlock.config import render_docker_compose, save_env
 
 class TestV0519P0Fixes(unittest.TestCase):
     def test_version_bumped_to_0_5_19(self):
-        self.assertEqual(__version__, "0.6.3")
+        self.assertEqual(__version__, "0.6.4")
 
     def test_caddy_mode_exposes_agent_ssh_port_while_keeping_http_local(self):
         caddy_compose = render_docker_compose(

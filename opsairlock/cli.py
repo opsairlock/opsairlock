@@ -190,6 +190,13 @@ def _cmd_install(args: argparse.Namespace) -> int:
 
     home = get_home()
     env_after_init = load_env(home)
+    if not args.dry_run:
+        if getattr(args, "deploy", False):
+            env_after_init["OPSAIRLOCK_ALLOW_REMOTE_DEPLOY"] = "1"
+            save_env(env_after_init, home=home)
+        elif "OPSAIRLOCK_ALLOW_REMOTE_DEPLOY" not in env_after_init:
+            env_after_init["OPSAIRLOCK_ALLOW_REMOTE_DEPLOY"] = "0"
+            save_env(env_after_init, home=home)
     proxy_mode = str(env_after_init.get("PROXY_MODE", "router")).strip().lower() or "router"
     if proxy_mode != "router":
         print(f"Free-port mode ({proxy_mode}) initialized locally (no Slack/Router dependency).")
@@ -976,7 +983,17 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     host_summary = collect_host_summary()
     if host_summary:
         print(f"Host: {host_summary}", flush=True)
-    paired = client.start_pairing(channel_type=args.channel, on_pair_url=_show_link, host_summary=host_summary)
+    from .config import resolve_allow_remote_deploy
+    allow_rd, _rd_src = resolve_allow_remote_deploy(env)
+    try:
+        paired = client.start_pairing(
+            channel_type=args.channel,
+            on_pair_url=_show_link,
+            host_summary=host_summary,
+            allow_remote_deploy=allow_rd,
+        )
+    except TypeError:
+        paired = client.start_pairing(channel_type=args.channel, on_pair_url=_show_link, host_summary=host_summary)
     env["OPSAIRLOCK_ROUTER_URL"] = router_url
     env["OPSAIRLOCK_ROUTER_TOKEN"] = str(paired["token"])
     import re as _re_sub
@@ -1035,6 +1052,48 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_deploy(args: argparse.Namespace) -> int:
+    from .config import resolve_allow_remote_deploy
+
+    home = get_home()
+    env = load_env(home)
+    action = str(getattr(args, "deploy_action", "status")).strip().lower()
+    dm = DaemonManager(home)
+
+    if action == "status":
+        effective, source = resolve_allow_remote_deploy(env)
+        dm_st = dm.status()
+        daemon_state = "daemon_online" if dm_st.get("running") else "daemon_offline"
+        state_word = "enabled" if effective else "disabled"
+        print(f"Remote deploy: {state_word} (source: {source}, {daemon_state})")
+        return 0
+
+    target_bool = action == "enable"
+    env["OPSAIRLOCK_ALLOW_REMOTE_DEPLOY"] = "1" if target_bool else "0"
+    save_env(env, home=home)
+
+    # Warn on stderr if process env overrides and conflicts with target value
+    raw_proc = os.environ.get("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY")
+    if raw_proc is not None and str(raw_proc).strip():
+        eff_now, eff_src = resolve_allow_remote_deploy(env)
+        if eff_src == "env_override_invalid" or eff_now != target_bool:
+            print(
+                f"[WARNING] Environment variable OPSAIRLOCK_ALLOW_REMOTE_DEPLOY={raw_proc!r} "
+                f"overrides local config (effective={ 'enabled' if eff_now else 'disabled' }, source={eff_src}).",
+                file=sys.stderr,
+            )
+
+    synced = dm.reload()
+    verb = "enabled" if target_bool else "disabled"
+    if synced:
+        print(f"Remote deploy {verb} (synced to running daemon).")
+    else:
+        print(f"Remote deploy {verb}: saved (daemon offline; will sync on next start).")
+    if not target_bool:
+        print("Existing active sessions are unaffected; run 'opsairlock revoke' to terminate active passes immediately.")
+    return 0
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     home = get_home()
     env = load_env(home)
@@ -1083,6 +1142,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--token", help="Deprecated: pre-issued router bearer token (prefer --token-file or --token-stdin)")
     p_inst.add_argument("--token-file", help="Read router bearer token from a 0600 file")
     p_inst.add_argument("--token-stdin", action="store_true", help="Read router bearer token from stdin")
+    p_inst.add_argument("--deploy", action="store_true", help="Allow remote Slack/Router 'deploy' profile grants on this host (default: disabled)")
     p_inst.add_argument("--skip-connect", action="store_true", help="Skip Slack pairing during install")
     p_inst.add_argument("--non-interactive", action="store_true")
     p_inst.add_argument("--dry-run", action="store_true")
@@ -1151,6 +1211,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dm.add_argument("--poll-interval", type=float, default=3.0)
     p_dm.add_argument("--once", action="store_true", help="Poll once and exit")
     p_dm.set_defaults(func=_cmd_daemon)
+
+    p_deploy = sub.add_parser("deploy", help="Enable, disable, or inspect local remote 'deploy' grant capability", allow_abbrev=False)
+    p_deploy.add_argument("deploy_action", choices=["enable", "disable", "status"], help="Action: enable, disable, or status")
+    p_deploy.set_defaults(func=_cmd_deploy)
 
     p_stat = sub.add_parser("status", help="Show airlock status and active TTL grants")
     p_stat.set_defaults(func=_cmd_status)

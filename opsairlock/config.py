@@ -381,3 +381,48 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 """
+
+
+REMOTE_DEPLOY_DISABLED_ERROR_CODE = "REMOTE_DEPLOY_DISABLED"
+REMOTE_DEPLOY_DISABLED_MESSAGE = (
+    "Remote deploy is disabled on this host. "
+    "Run 'opsairlock deploy enable' locally on the host to enable it."
+)
+
+
+def resolve_allow_remote_deploy(
+    env_local: Optional[Dict[str, str]] = None,
+    os_env: Optional[Dict[str, str]] = None,
+) -> tuple[bool, str]:
+    """Total-function evaluator for effective allow_remote_deploy (Fail-Closed).
+
+    Precedence:
+      1. Process env var OPSAIRLOCK_ALLOW_REMOTE_DEPLOY:
+         - "1" / "true"  -> (True, "env_override")
+         - "0" / "false" -> (False, "env_override")
+         - other non-empty -> (False, "env_override_invalid")
+      2. Persisted .env.airlock OPSAIRLOCK_ALLOW_REMOTE_DEPLOY:
+         - "1" / "true"  -> (True, "config")
+         - "0" / "false" -> (False, "config")
+         - missing/invalid -> (False, "default")
+    """
+    proc_env = os.environ if os_env is None else os_env
+    raw_env = proc_env.get("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY")
+    if raw_env is not None:
+        norm_env = str(raw_env).strip().lower()
+        if norm_env:
+            if norm_env in ("1", "true"):
+                return True, "env_override"
+            if norm_env in ("0", "false"):
+                return False, "env_override"
+            return False, "env_override_invalid"
+
+    local_map = env_local or {}
+    raw_cfg = local_map.get("OPSAIRLOCK_ALLOW_REMOTE_DEPLOY")
+    if raw_cfg is not None:
+        norm_cfg = str(raw_cfg).strip().lower()
+        if norm_cfg in ("1", "true"):
+            return True, "config"
+        if norm_cfg in ("0", "false"):
+            return False, "config"
+    return False, "default"
